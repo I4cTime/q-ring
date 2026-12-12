@@ -4,7 +4,7 @@ export default defineConfig([
   {
     entry: { index: "src/index.ts" },
     format: "esm",
-    target: "node18",
+    target: "node24",
     platform: "node",
     banner: { js: "#!/usr/bin/env node" },
     clean: true,
@@ -13,7 +13,7 @@ export default defineConfig([
   {
     entry: { mcp: "src/mcp.ts" },
     format: "esm",
-    target: "node18",
+    target: "node24",
     platform: "node",
     banner: { js: "#!/usr/bin/env node" },
     sourcemap: true,

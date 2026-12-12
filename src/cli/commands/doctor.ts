@@ -36,12 +36,16 @@ function auditDir(): string {
   return process.env.QRING_AUDIT_DIR ?? configDir();
 }
 
+/** Mirrors `engines.node` in package.json. */
+const MIN_NODE_MAJOR = 24;
+
 function checkNode(): CheckResult {
   const major = Number(process.versions.node.split(".")[0]);
+  const ok = major >= MIN_NODE_MAJOR;
   return {
     name: "node runtime",
-    status: major >= 18 ? "ok" : "fail",
-    detail: `v${process.versions.node}${major >= 18 ? "" : " — q-ring requires Node >= 18"}`,
+    status: ok ? "ok" : "fail",
+    detail: `v${process.versions.node}${ok ? "" : ` - q-ring requires Node >= ${MIN_NODE_MAJOR}`}`,
   };
 }
 
@@ -155,7 +159,7 @@ function checkPolicy(projectPath: string): CheckResult {
     status: "ok",
     detail: active.length
       ? `active: ${active.join(", ")}`
-      : "none configured (add a \"policy\" section to .q-ring.json to enable)",
+      : 'none configured (add a "policy" section to .q-ring.json to enable)',
   };
 }
 
@@ -248,7 +252,11 @@ function checkKeyringStorage(projectPath: string, fix: boolean): CheckResult {
     case "missing":
       return { name, status: "ok", detail: `no file for default keyring "${sniff.name}"` };
     case "unknown":
-      return { name, status: "ok", detail: `default keyring "${sniff.name}" is in an unrecognised format` };
+      return {
+        name,
+        status: "ok",
+        detail: `default keyring "${sniff.name}" is in an unrecognised format`,
+      };
     case "plaintext":
       break;
   }
@@ -368,10 +376,14 @@ export function registerDoctorCommand(program: Command): void {
 
       console.log();
       if (failed > 0) {
-        console.log(`  ${c.red(`${failed} check(s) failed`)}${warned ? c.dim(`, ${warned} warning(s)`) : ""}\n`);
+        console.log(
+          `  ${c.red(`${failed} check(s) failed`)}${warned ? c.dim(`, ${warned} warning(s)`) : ""}\n`,
+        );
         process.exitCode = 1;
       } else if (warned > 0) {
-        console.log(`  ${c.yellow(`${warned} warning(s)`)} ${c.dim("— everything critical is healthy")}\n`);
+        console.log(
+          `  ${c.yellow(`${warned} warning(s)`)} ${c.dim("— everything critical is healthy")}\n`,
+        );
       } else {
         console.log(`  ${c.green("All checks passed.")}\n`);
       }
