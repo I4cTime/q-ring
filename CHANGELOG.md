@@ -4,6 +4,22 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Security
+- **Patched transitive advisories in the shipped package.** The lockfile now
+  resolves `cross-spawn` to 7.1.2 (one critical and two high advisories:
+  command and argument injection on Windows when spawning batch files,
+  GHSA-w3gc-668g-rf8f and siblings) and `@hono/node-server` to 2.1.11 (two
+  moderate: backslash path parsing, unhandled `ECONNRESET` during a WebSocket
+  upgrade). Both arrive through `@modelcontextprotocol/sdk`; q-ring's own code
+  did not change. The pnpm overrides pin `cross-spawn >=7.1.1 <8` and
+  `@hono/node-server >=2.1.6` so a future install cannot slide back, and the
+  development-only `minimatch` is held at `>=11.0.8` for its two moderate
+  ReDoS advisories. `pnpm audit` is clean.
+
+### Changed
+- **Dependencies.** `commander` 15.1.0; the bundled status-dashboard client is
+  rebuilt on Preact 11.2.0 (development group bump, no behaviour change).
+
 ## [0.19.2] — 2026-11-14
 
 ### Added
