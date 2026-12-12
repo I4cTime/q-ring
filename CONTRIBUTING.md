@@ -4,7 +4,7 @@ Thanks for helping improve q-ring! This guide covers the dev environment, projec
 
 ## Dev environment
 
-- **Node** ≥ 18 (CI runs 22, releases build on 24) and **pnpm** — the exact pnpm version is pinned via the `packageManager` field in `package.json` (use `corepack enable` and it resolves automatically).
+- **Node** >= 24 (CI tests 24 and 26, releases build on 24) and **pnpm** — the exact pnpm version is pinned via the `packageManager` field in `package.json` (use `corepack enable` and it resolves automatically).
 - Install and build:
 
   ```bash

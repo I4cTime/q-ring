@@ -440,8 +440,8 @@ CHANGELOG.
 - **The status dashboard's HTTP API.** `/api/status` and the SSE stream
   behind `qring status` / `status_dashboard` serve the bundled page only.
   The command, its flags and the tool are frozen; the payload is not.
-- **macOS and Windows.** The CI legs for macOS and Windows (and the Node 18
-  build-only leg) run with `continue-on-error` in `.github/workflows/ci.yml`.
+- **macOS and Windows.** The CI legs for macOS and Windows (and the Node 26
+  leg) run with `continue-on-error` in `.github/workflows/ci.yml`.
   Linux is the tested platform; behaviour elsewhere is best effort until
   those legs block.
 
@@ -491,9 +491,9 @@ input or output field; change a stored format so that data written by the
 previous major can no longer be read; or raise the minimum Node.js version.
 Anything removed in a major was deprecated first, under the policy below.
 
-**Node.js floor.** `engines.node` is `>=18` in 0.19. Node 18 is end of
-life, so 1.0 may raise the floor to `>=20`; after 1.0, only a major raises
-it.
+**Node.js floor.** `engines.node` is `>=24` from 0.20 (it was `>=18`
+through 0.19; Node 18 and 20 are end of life, and Claude Desktop runs MCP
+bundles on its built-in Node 24). After 1.0, only a major raises it.
 
 **Security exception.** A fix for a vulnerability may tighten frozen
 behaviour in any release (refuse something that used to be allowed), as

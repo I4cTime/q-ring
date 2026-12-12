@@ -17,8 +17,19 @@ All notable changes to this project will be documented in this file.
   ReDoS advisories. `pnpm audit` is clean.
 
 ### Changed
-- **Dependencies.** `commander` 15.1.0; the bundled status-dashboard client is
-  rebuilt on Preact 11.2.0 (development group bump, no behaviour change).
+- **Node.js floor raised to 24.** `engines.node` is now `>=24` (it was `>=18`
+  since the first release). Node 18 and 20 are end of life, the HTTP transport's
+  `@hono/node-server` already needed 20, and Claude Desktop runs MCP bundles on
+  its built-in Node 24, so the old floor had stopped being true. The build now
+  targets `node24`, the MCPB manifest declares `runtimes.node >=24`, the
+  Homebrew formula depends on `node@24`, CI tests Node 24 on Linux, macOS and
+  Windows plus Node 26 on Linux, and `qring doctor` fails its "node runtime"
+  check below 24. If you run q-ring on Node 20 or 22, upgrade Node before
+  taking 0.20; nothing else changes. This is the last floor move before 1.0;
+  after 1.0 only a major raises it (see `docs/stability.md`).
+- **Dependencies.** `commander` 15.1.0; `tsup` 9 for the build (needs the new
+  floor); the bundled status-dashboard client is rebuilt on Preact 11.2.0
+  (development group bump, no behaviour change).
 
 ## [0.19.2] — 2026-11-14
 

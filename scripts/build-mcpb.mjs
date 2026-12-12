@@ -105,7 +105,7 @@ writeFileSync(
           required: false,
         },
       },
-      compatibility: { platforms: ["darwin", "linux", "win32"], runtimes: { node: ">=20" } },
+      compatibility: { platforms: ["darwin", "linux", "win32"], runtimes: { node: ">=24" } },
     },
     null,
     2,
