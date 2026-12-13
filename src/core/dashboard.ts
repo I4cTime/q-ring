@@ -139,6 +139,8 @@ export interface PolicySnapshot {
   };
   maxTtlSeconds?: number;
   maxRuntimeSeconds?: number;
+  /** policy.exec.mcpMaxProfile: least restrictive exec profile an MCP caller may pick. */
+  mcpMaxProfile?: "restricted" | "ci" | "unrestricted";
   /**
    * Set when `.q-ring.json` cannot be loaded as a policy. Every policy gate
    * refuses while this is set; the dashboard reports it instead of failing.
@@ -397,6 +399,7 @@ function buildPolicySnapshot(projectPath: string): PolicySnapshot {
     },
     maxTtlSeconds: sec.maxTtlSeconds,
     maxRuntimeSeconds: exec.maxRuntimeSeconds,
+    mcpMaxProfile: exec.mcpMaxProfile,
   };
 }
 

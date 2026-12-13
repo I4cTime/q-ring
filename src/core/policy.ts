@@ -34,6 +34,12 @@ const execPolicySchema = z
     denyCommands: stringArray.optional(),
     maxRuntimeSeconds: z.number().optional(),
     allowNetwork: z.boolean().optional(),
+    /**
+     * Least restrictive exec profile an MCP caller (exec_with_secrets) may
+     * select, and its default. Order: restricted < ci < unrestricted. The
+     * CLI is the operator and is not bound by it.
+     */
+    mcpMaxProfile: z.enum(["restricted", "ci", "unrestricted"]).optional(),
   })
   .strict();
 const secretsPolicySchema = z
