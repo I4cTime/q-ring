@@ -15,11 +15,9 @@ import {
   verifyAuditChain,
   exportAudit,
   detectAnomalies,
+  verifyAuditChainForAgent,
 } from "../../core/observer.js";
-import {
-  resetFakeKeyring,
-  setKeyringUnavailable,
-} from "../helpers/fake-keyring.js";
+import { resetFakeKeyring, setKeyringUnavailable } from "../helpers/fake-keyring.js";
 
 let auditDir: string;
 const auditFile = () => join(auditDir, "audit.jsonl");
@@ -118,5 +116,112 @@ describe("audit chain tamper-evidence (A6)", () => {
     const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
     expect(verifyAuditChain().intact).toBe(true);
     errSpy.mockRestore();
+  });
+});
+
+describe("verifyAuditChainForAgent (agent-visible numbering)", () => {
+  // Raw lines: 0 read, 1 canary, 2 read, 3 canary_alert, 4 read.
+  // Agent-visible lines: 0 (raw 0), 1 (raw 2), 2 (raw 4).
+  function seedWithCanaries(): void {
+    logAudit({ action: "read", key: "K0", scope: "q-ring:global", source: "cli" });
+    logAudit({ action: "canary", key: "HONEY", scope: "q-ring:global", source: "cli" });
+    logAudit({ action: "read", key: "K1", scope: "q-ring:global", source: "cli" });
+    logAudit({ action: "canary_alert", key: "HONEY", scope: "q-ring:global", source: "hook" });
+    logAudit({ action: "read", key: "K2", scope: "q-ring:global", source: "cli" });
+  }
+
+  function tamperLine(index: number): void {
+    const lines = readFileSync(auditFile(), "utf8").split("\n").filter(Boolean);
+    const ev = JSON.parse(lines[index]);
+    ev.detail = "edited";
+    lines[index] = JSON.stringify(ev);
+    writeFileSync(auditFile(), lines.join("\n") + "\n");
+  }
+
+  it("an intact chain with interleaved canary lines counts visible lines only", () => {
+    seedWithCanaries();
+    expect(verifyAuditChain().totalEvents).toBe(5);
+    expect(verifyAuditChainForAgent()).toEqual({
+      ok: true,
+      valid: true,
+      totalEvents: 3,
+      validEvents: 3,
+    });
+  });
+
+  it("a break on a visible line is reported at its visible index", () => {
+    seedWithCanaries();
+    // Editing raw line 3 (canary_alert) breaks raw line 4, visible index 2.
+    tamperLine(3);
+    expect(verifyAuditChain().brokenAt).toBe(4);
+    const result = verifyAuditChainForAgent();
+    expect(result).toEqual({
+      ok: true,
+      valid: false,
+      brokenAt: 2,
+      totalEvents: 3,
+      validEvents: 2,
+    });
+    expect(result).not.toHaveProperty("brokenEvent");
+  });
+
+  it("a tampered canary line is reported at the next visible index", () => {
+    seedWithCanaries();
+    // Editing raw line 1 (canary) breaks raw line 2, visible index 1.
+    tamperLine(1);
+    expect(verifyAuditChain().brokenAt).toBe(2);
+    const result = verifyAuditChainForAgent();
+    expect(result.valid).toBe(false);
+    expect(result.brokenAt).toBe(1);
+    expect(result.validEvents).toBe(1);
+    expect(result).not.toHaveProperty("brokenEvent");
+  });
+
+  it("a break landing on a hidden line points at the next visible line", () => {
+    seedWithCanaries();
+    // Editing raw line 2 (read) breaks raw line 3 (canary_alert, hidden):
+    // the agent sees the break at the next visible line, visible index 2.
+    tamperLine(2);
+    const raw = verifyAuditChain();
+    expect(raw.brokenAt).toBe(3);
+    expect(raw.brokenEvent?.action).toBe("canary_alert");
+    const result = verifyAuditChainForAgent();
+    expect(result.brokenAt).toBe(2);
+    expect(result.validEvents).toBe(2);
+    expect(JSON.stringify(result)).not.toContain("HONEY");
+  });
+
+  it("a break with no visible line after it reports the visible count", () => {
+    logAudit({ action: "read", key: "K0", scope: "q-ring:global", source: "cli" });
+    logAudit({ action: "read", key: "K1", scope: "q-ring:global", source: "cli" });
+    logAudit({ action: "canary", key: "HONEY", scope: "q-ring:global", source: "cli" });
+    tamperLine(1);
+    expect(verifyAuditChain().brokenAt).toBe(2);
+    expect(verifyAuditChainForAgent()).toMatchObject({ valid: false, brokenAt: 2, totalEvents: 2 });
+  });
+
+  it("an anchor mismatch keeps the reason and points at the last visible line", () => {
+    seedWithCanaries();
+    logAudit({ action: "read", key: "K3", scope: "q-ring:global", source: "cli" });
+    // Drop the head line: the prefix still chains, only the anchor reveals it.
+    const lines = readFileSync(auditFile(), "utf8").split("\n").filter(Boolean);
+    writeFileSync(auditFile(), lines.slice(0, -1).join("\n") + "\n");
+    const raw = verifyAuditChain();
+    expect(raw.reason).toMatch(/anchor/i);
+    expect(raw.brokenAt).toBe(4);
+    const result = verifyAuditChainForAgent();
+    expect(result.valid).toBe(false);
+    expect(result.reason).toBe(raw.reason);
+    expect(result.brokenAt).toBe(2);
+    expect(result.totalEvents).toBe(3);
+  });
+
+  it("an empty log is intact with zero counts", () => {
+    expect(verifyAuditChainForAgent()).toEqual({
+      ok: true,
+      valid: true,
+      totalEvents: 0,
+      validEvents: 0,
+    });
   });
 });
