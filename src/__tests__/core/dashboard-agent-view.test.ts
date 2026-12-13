@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 
@@ -14,10 +14,14 @@ vi.mock("../../core/notify.js", () => ({
   notifyApprovalRequested: vi.fn(),
 }));
 
-import { setSecret, getSecret } from "../../core/keyring.js";
+import { setSecret, getSecret, entangleSecrets } from "../../core/keyring.js";
 import { plantCanary } from "../../core/canary.js";
 import { resetCanaryAlertThrottle } from "../../core/canary-alert.js";
-import { startDashboardServer } from "../../core/dashboard.js";
+import { startDashboardServer, collectSnapshot } from "../../core/dashboard.js";
+import { grantApproval } from "../../core/approval.js";
+import { globalService } from "../../core/scope.js";
+import { setPolicyRoot, clearPolicyCache } from "../../core/policy.js";
+import { logAudit } from "../../core/observer.js";
 import { resetFakeKeyring } from "../helpers/fake-keyring.js";
 
 type Snapshot = {
@@ -132,5 +136,131 @@ describe("the operator's dashboard lists canaries with their trips", () => {
 
     const page = await fetch(`${base}/?token=${dash.token}`);
     expect(await page.text()).toContain("agentView:false");
+  });
+});
+
+async function firstSseFrame(): Promise<string> {
+  const controller = new AbortController();
+  const res = await fetch(`${base}/events?token=${dash.token}`, { signal: controller.signal });
+  const reader = res.body!.getReader();
+  let buffer = "";
+  while (!buffer.includes("\n\n")) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += new TextDecoder().decode(value);
+  }
+  controller.abort();
+  return buffer.split("\n\n")[0].replace(/^data: /, "");
+}
+
+describe("an agent-view dashboard applies the caller's key policy", () => {
+  const HIDDEN = ["HIDDEN_KEY", "TAGGED_HIDDEN"];
+  let policyDir: string;
+
+  beforeEach(() => {
+    policyDir = mkdtempSync(join(tmpdir(), "qring-dash-policy-"));
+    // Fresh registries (entanglements, approvals) for this block only.
+    process.env.QRING_CONFIG_DIR = join(policyDir, "config");
+    writeFileSync(
+      join(policyDir, ".q-ring.json"),
+      JSON.stringify({
+        secrets: {
+          HIDDEN_KEY: { required: true },
+          TAGGED_HIDDEN: { required: true },
+          WANTED_KEY: { required: true },
+        },
+        policy: { mcp: { deniedKeys: ["HIDDEN_KEY"], deniedTags: ["prod"] } },
+      }),
+    );
+    setPolicyRoot(policyDir);
+    clearPolicyCache();
+    // The dashboard resolves its manifest from the cwd.
+    vi.spyOn(process, "cwd").mockReturnValue(policyDir);
+
+    const cli = { scope: "global" as const, source: "cli" as const };
+    setSecret("VISIBLE_KEY", "visible-1", cli);
+    setSecret("HIDDEN_KEY", "hidden-1", cli);
+    setSecret("TAGGED_HIDDEN", "hidden-2", { ...cli, tags: ["prod"] });
+    entangleSecrets("VISIBLE_KEY", cli, "HIDDEN_KEY", cli);
+    entangleSecrets("VISIBLE_KEY", cli, "REAL_KEY", cli);
+    grantApproval("HIDDEN_KEY", "global", globalService());
+    grantApproval("VISIBLE_KEY", "global", globalService());
+    getSecret("HIDDEN_KEY", cli);
+    getSecret("TAGGED_HIDDEN", cli);
+    getSecret("VISIBLE_KEY", cli);
+    // An MCP session that read the tagged key before the policy denied it.
+    logAudit({ action: "read", key: "TAGGED_HIDDEN", source: "mcp", detail: "earlier read" });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    setPolicyRoot(process.cwd());
+    clearPolicyCache();
+    delete process.env.QRING_CONFIG_DIR;
+    rmSync(policyDir, { recursive: true, force: true });
+  });
+
+  it("collectSnapshot(true) names no hidden key in any collection", () => {
+    const snap = collectSnapshot(true);
+
+    const keys = snap.secrets.map((s) => s.key);
+    expect(keys).toContain("VISIBLE_KEY");
+    expect(keys).toContain("REAL_KEY");
+    for (const key of HIDDEN) expect(keys).not.toContain(key);
+    expect(snap.health.total).toBe(keys.length);
+
+    // Links are stored both ways: only VISIBLE_KEY <-> REAL_KEY survives.
+    expect(snap.entanglements.map((p) => `${p.source.key}>${p.target.key}`).sort()).toEqual([
+      "REAL_KEY>VISIBLE_KEY",
+      "VISIBLE_KEY>REAL_KEY",
+    ]);
+    expect(snap.approvals.map((a) => a.key)).toEqual(["VISIBLE_KEY"]);
+
+    expect(snap.audit.some((e) => e.key === "VISIBLE_KEY")).toBe(true);
+    expect(snap.audit.some((e) => e.detail === "entangled with REAL_KEY")).toBe(true);
+    expect(snap.manifest?.missing).toEqual(["WANTED_KEY"]);
+    expect(snap.manifest?.declared).toBe(3);
+
+    const json = JSON.stringify(snap);
+    for (const key of HIDDEN) expect(json, key).not.toContain(key);
+  });
+
+  it("collectSnapshot(false) still shows the operator everything", () => {
+    const snap = collectSnapshot(false);
+
+    const keys = snap.secrets.map((s) => s.key);
+    for (const key of [...HIDDEN, "VISIBLE_KEY"]) expect(keys).toContain(key);
+    expect(snap.entanglements).toHaveLength(4);
+    expect(snap.approvals.map((a) => a.key).sort()).toEqual(["HIDDEN_KEY", "VISIBLE_KEY"]);
+    expect(snap.audit.some((e) => e.key === "HIDDEN_KEY" && e.action === "read")).toBe(true);
+    expect(snap.audit.some((e) => e.detail === "entangled with HIDDEN_KEY")).toBe(true);
+    expect(snap.sessions.flatMap((s) => s.keys)).toContain("TAGGED_HIDDEN");
+    expect(snap.auditMetrics.topRead.map((r) => r.key)).toContain("HIDDEN_KEY");
+    expect(snap.manifest?.missing).toEqual(["HIDDEN_KEY", "TAGGED_HIDDEN", "WANTED_KEY"]);
+  });
+
+  it("/api/status names no hidden key", async () => {
+    const res = await fetch(`${base}/api/status?token=${dash.token}`);
+    const raw = await res.text();
+    expect(raw).toContain("VISIBLE_KEY");
+    for (const key of HIDDEN) expect(raw, key).not.toContain(key);
+  });
+
+  it("the first SSE frame names no hidden key", async () => {
+    const raw = await firstSseFrame();
+    expect(raw).toContain("VISIBLE_KEY");
+    for (const key of HIDDEN) expect(raw, key).not.toContain(key);
+  });
+
+  it("an unreadable policy hides every key instead of failing the snapshot", () => {
+    writeFileSync(join(policyDir, ".q-ring.json"), "{ not json");
+    clearPolicyCache();
+
+    const snap = collectSnapshot(true);
+    expect(snap.secrets).toEqual([]);
+    expect(snap.approvals).toEqual([]);
+    expect(snap.entanglements).toEqual([]);
+    expect(snap.audit.every((e) => e.key === undefined)).toBe(true);
+    expect(snap.policy.policyError).toBeDefined();
   });
 });

@@ -12,7 +12,8 @@
 
 import { listSecrets, setSecret, checkKeyWritePolicy } from "./keyring.js";
 import { checkDecay } from "./envelope.js";
-import { detectAnomalies, logAudit } from "./observer.js";
+import { detectAnomalies, logAudit, type AccessAnomaly } from "./observer.js";
+import { checkKeyReadPolicy } from "./policy.js";
 import { generateSecret } from "./noise.js";
 import { fireHooks } from "./hooks.js";
 import { c, SYMBOLS } from "../utils/colors.js";
@@ -56,6 +57,44 @@ function defaultConfig(): AgentConfig {
   };
 }
 
+/**
+ * Key-name visibility for an MCP health scan: a listed key is visible when one
+ * of its entries passed the key policy; a name not in the vault (a deleted key
+ * in the audit log) is judged on its name alone against the scope's project.
+ */
+function mcpKeyVisibility(
+  globalListed: { key: string }[],
+  projectListed: { pp: string; entries: { key: string }[] }[],
+  visibleEntries: { key: string }[],
+): (key: string) => boolean {
+  const visible = new Set(visibleEntries.map((e) => e.key));
+  const listed = [...globalListed, ...projectListed.flatMap((p) => p.entries)];
+  const hidden = new Set(listed.filter((e) => !visible.has(e.key)).map((e) => e.key));
+  const policyPaths = projectListed.length ? projectListed.map((p) => p.pp) : [process.cwd()];
+  return (key) =>
+    visible.has(key) ||
+    (!hidden.has(key) && policyPaths.every((pp) => checkKeyReadPolicy(key, undefined, pp).allowed));
+}
+
+/**
+ * Anomalies an MCP caller may see: sample events naming a hidden key are
+ * dropped, and so is a count-based anomaly that counted any of them, since its
+ * description would still reflect reads the caller may not see. A chain break
+ * stays (the event goes, the verdict does not).
+ */
+function anomaliesForMcp(
+  anomalies: AccessAnomaly[],
+  isKeyVisible: (key: string) => boolean,
+): AccessAnomaly[] {
+  const out: AccessAnomaly[] = [];
+  for (const a of anomalies) {
+    const events = a.events.filter((e) => e.key === undefined || isKeyVisible(e.key));
+    if (events.length < a.events.length && a.type !== "tampered") continue;
+    out.push({ ...a, events });
+  }
+  return out;
+}
+
 export function runHealthScan(config: Partial<AgentConfig> = {}): AgentReport {
   const cfg = { ...defaultConfig(), ...config };
 
@@ -72,13 +111,28 @@ export function runHealthScan(config: Partial<AgentConfig> = {}): AgentReport {
   };
   const writeSource = cfg.writeSource ?? "agent";
 
+  // An MCP caller (agent_scan) sees only the keys its key policy lets it
+  // list: hidden keys are dropped before any count, warning or rotation, the
+  // same filter listSecrets applies to source "mcp". The global listing has
+  // no project of its own, so it is judged against the first scanned project
+  // (the MCP server pins the policy root anyway, see setPolicyRoot).
+  const mcpView = writeSource === "mcp";
+  const globalPolicyPath = cfg.projectPaths[0] ?? process.cwd();
+  const readable =
+    (projectPath: string) =>
+    (e: { key: string; envelope?: { meta: { tags?: string[] } } }): boolean =>
+      !mcpView || checkKeyReadPolicy(e.key, e.envelope?.meta.tags, projectPath).allowed;
+
   // Scan global scope
-  const globalEntries = listSecrets({ scope: "global", source: "agent" });
+  const globalListed = listSecrets({ scope: "global", source: "agent" });
+  const globalEntries = globalListed.filter(readable(globalPolicyPath));
 
   // Scan project scopes
-  const projectEntries = cfg.projectPaths.flatMap((pp) =>
-    listSecrets({ scope: "project", projectPath: pp, source: "agent" }),
-  );
+  const projectListed = cfg.projectPaths.map((pp) => ({
+    pp,
+    entries: listSecrets({ scope: "project", projectPath: pp, source: "agent" }),
+  }));
+  const projectEntries = projectListed.flatMap(({ pp, entries }) => entries.filter(readable(pp)));
 
   const allEntries = [...globalEntries, ...projectEntries];
   report.totalSecrets = allEntries.length;
@@ -106,7 +160,8 @@ export function runHealthScan(config: Partial<AgentConfig> = {}): AgentReport {
           reason: decision.reason ?? "denied by policy",
         });
       } else if (cfg.autoRotate) {
-        const fmt = (entry.envelope?.meta.rotationFormat ?? "api-key") as import("./noise.js").NoiseFormat;
+        const fmt = (entry.envelope?.meta.rotationFormat ??
+          "api-key") as import("./noise.js").NoiseFormat;
         const prefix = entry.envelope?.meta.rotationPrefix;
         const newValue = generateSecret({ format: fmt, prefix });
         setSecret(entry.key, newValue, writeOpts);
@@ -118,13 +173,16 @@ export function runHealthScan(config: Partial<AgentConfig> = {}): AgentReport {
           source: writeSource,
           detail: "auto-rotated by agent (expired)",
         });
-        fireHooks({
-          action: "rotate",
-          key: entry.key,
-          scope: entry.scope,
-          timestamp: new Date().toISOString(),
-          source: writeSource,
-        }, entry.envelope?.meta.tags).catch(() => {});
+        fireHooks(
+          {
+            action: "rotate",
+            key: entry.key,
+            scope: entry.scope,
+            timestamp: new Date().toISOString(),
+            source: writeSource,
+          },
+          entry.envelope?.meta.tags,
+        ).catch(() => {});
       }
     } else if (decay.isStale) {
       report.stale++;
@@ -137,7 +195,9 @@ export function runHealthScan(config: Partial<AgentConfig> = {}): AgentReport {
   }
 
   // Check for anomalies
-  const anomalies = detectAnomalies();
+  const anomalies = mcpView
+    ? anomaliesForMcp(detectAnomalies(), mcpKeyVisibility(globalListed, projectListed, allEntries))
+    : detectAnomalies();
   report.anomalies = anomalies.length;
   for (const a of anomalies) {
     report.warnings.push(`ANOMALY [${a.type}]: ${a.description}`);
@@ -149,17 +209,13 @@ export function runHealthScan(config: Partial<AgentConfig> = {}): AgentReport {
 function formatReport(report: AgentReport, verbose: boolean): string {
   const lines: string[] = [];
 
-  lines.push(
-    `${c.bold(`${SYMBOLS.shield} q-ring agent scan`)} ${c.dim(report.timestamp)}`,
-  );
+  lines.push(`${c.bold(`${SYMBOLS.shield} q-ring agent scan`)} ${c.dim(report.timestamp)}`);
   lines.push(
     `  ${c.dim("secrets:")} ${report.totalSecrets}  ${c.green(`${SYMBOLS.check} ${report.healthy}`)}  ${c.yellow(`${SYMBOLS.warning} ${report.stale}`)}  ${c.red(`${SYMBOLS.cross} ${report.expired}`)}  ${c.dim(`anomalies: ${report.anomalies}`)}`,
   );
 
   if (report.rotated.length > 0) {
-    lines.push(
-      `  ${c.cyan(`${SYMBOLS.zap} auto-rotated:`)} ${report.rotated.join(", ")}`,
-    );
+    lines.push(`  ${c.cyan(`${SYMBOLS.zap} auto-rotated:`)} ${report.rotated.join(", ")}`);
   }
 
   if (verbose && report.warnings.length > 0) {
@@ -184,9 +240,7 @@ export async function startAgent(config: Partial<AgentConfig> = {}): Promise<voi
   console.log(
     `${c.bold(`${SYMBOLS.zap} q-ring agent started`)} ${c.dim(`(interval: ${cfg.intervalSeconds}s, auto-rotate: ${cfg.autoRotate})`)}`,
   );
-  console.log(
-    c.dim(`  monitoring: global + ${cfg.projectPaths.length} project(s)`),
-  );
+  console.log(c.dim(`  monitoring: global + ${cfg.projectPaths.length} project(s)`));
   console.log();
 
   const scan = () => {
