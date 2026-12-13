@@ -80,8 +80,35 @@ All notable changes to this project will be documented in this file.
   equality oracle: comparing two environments no longer reveals whether a
   gated value matches another. The new diff status is additive and ships under
   the stability contract's security exception. Refs #149.
+- **Shell hooks and the JIT helpers no longer see q-ring's passphrases, and
+  the audit log no longer records what a hook printed.** A shell hook, the
+  `http` JIT helper and the `aws-sts` JIT helper used to start with q-ring's
+  whole environment, so a hook command (or anything it ran) could read
+  `QRING_FILE_PASSPHRASE` and `QRING_MEMORY_PASSPHRASE`. They now spawn with
+  `withoutQringCredentials(process.env)`, which drops both. The audit detail
+  for a shell hook is now only its exit status, `hook:<id> ok` or
+  `hook:<id> fail (exit n | timeout | signal SIG | output limit | spawn
+  error)`; it never holds stdout, stderr or the command line. The output
+  returned to the CLI caller is stripped of control characters and capped at
+  1024 characters. Refs #153.
+- **The approval HMAC key moved from a file to the OS keyring.** The key that
+  signs approval grants lived in the `0600` file `.approval-key` beside the
+  registry, so any process running as your user could read it and forge a
+  grant. It is now the keyring entry `qring-approvals` / `hmac-key`, stored
+  through the same backend as the audit anchor key, as defence in depth: a
+  process that can read your files no longer gets the signing key with them.
+  An existing `.approval-key` is imported on first use, read back from the
+  keyring, then deleted, so grants made before the upgrade keep verifying.
+  On a host without a keyring the file path still works and prints one line
+  to stderr, `q-ring: approval key: OS keyring unavailable, using
+  <configDir>/.approval-key (grants can be forged by any process running as
+  this user)`. Refs #151.
 
 ### Changed
+- **`qring doctor` checks the approval key.** The new `approval key` check is
+  ok when the key is "in OS keyring", warns when it still depends on the file
+  (keyring unavailable, a file not yet migrated, or a stale leftover file next
+  to a keyring key), and fails when the file exists but cannot be read.
 - **Node.js floor raised to 24.** `engines.node` is now `>=24` (it was `>=18`
   since the first release). Node 18 and 20 are end of life, the HTTP transport's
   `@hono/node-server` already needed 20, and Claude Desktop runs MCP bundles on

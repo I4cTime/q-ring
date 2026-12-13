@@ -312,6 +312,7 @@ Other keychain entries q-ring owns:
 | Service | Account | Holds |
 | --- | --- | --- |
 | `qring-audit-chain` | `hmac-key`, `chain-head` | Audit anchor key and head HMAC |
+| `qring-approvals` | `hmac-key` | Approval grant signing key |
 | `qring-memory-key` | `encryption-key` | Agent memory key |
 | `q-ring-teleport` | `identity` | Teleport X25519 private key (PKCS8 DER, base64) |
 

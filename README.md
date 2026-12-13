@@ -457,7 +457,7 @@ qring hook disable <id>
 qring hook test <id>
 ```
 
-Hooks are fire-and-forget: a failing hook never blocks secret operations. The hook registry is stored at `~/.config/q-ring/hooks.json`.
+Hooks are fire-and-forget: a failing hook never blocks secret operations. Shell hooks start without `QRING_FILE_PASSPHRASE` and `QRING_MEMORY_PASSPHRASE`, and the audit log records only a hook's exit status, never its output. The hook registry is stored at `~/.config/q-ring/hooks.json`.
 
 **SSRF protection:** HTTP hook URLs targeting private/loopback IP ranges (`127.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16`, `::1`, `fc00::/7`) are blocked by default. DNS is checked up front *and* re-validated at connect time, so a hostname can't pass the check then rebind to a private address before the socket opens. To allow hooks targeting local services (e.g. during development), set the environment variable `QRING_ALLOW_PRIVATE_HOOKS=1` (the older spelling `Q_RING_ALLOW_PRIVATE_HOOKS=1` still works until 1.0, with a deprecation warning).
 

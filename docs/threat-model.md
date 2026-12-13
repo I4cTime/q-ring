@@ -126,6 +126,9 @@ keychain the same way q-ring does; no local tool changes that.
   HMAC-signed and bound to the resolved project identity
   (`q-ring:project:<hash>`), so a grant in project A does not satisfy
   project B (v0.14).
+  The signing key lives in the OS keyring (`qring-approvals`), not in a
+  file beside the registry; without a keyring q-ring falls back to a
+  `0600` file, warns once, and `qring doctor` flags it.
 - Bulk paths (`export_secrets`, `teleport_pack`) and entanglement
   writes go through the same key-level policy checks — entanglement
   can no longer be used as a policy-bypass write primitive (v0.14).
@@ -245,6 +248,9 @@ keychain the same way q-ring does; no local tool changes that.
   run` on a file-backend host can therefore recover the passphrase. Until
   a file- or keyring-held passphrase lands (planned for 0.20), run
   untrusted commands from a shell that does not hold the passphrase.
+- Shell hooks and the JIT `http` and `aws-sts` helpers start without those
+  two variables, and the audit log records a shell hook's exit status only,
+  never its stdout, stderr or command.
 - Corrupt registry files are moved aside to `<name>.corrupt-<ts>` and
   never silently overwritten.
 
