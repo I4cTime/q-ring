@@ -7,12 +7,13 @@
 
 import { existsSync, writeFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { execFile, spawn } from "node:child_process";
+import { execFile, spawn, type ExecFileException } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { httpRequest } from "../utils/http-request.js";
 import { loadJsonRegistry } from "../utils/registry.js";
 import { logAudit } from "./observer.js";
 import { checkSSRF } from "./ssrf.js";
+import { withoutQringCredentials } from "./child-env.js";
 import { configDir } from "../utils/config-dir.js";
 
 export type HookType = "shell" | "http" | "signal";
@@ -49,7 +50,14 @@ export interface HookPayload {
 export interface HookResult {
   hookId: string;
   success: boolean;
+  /** Human-readable outcome for the caller (CLI output). Never audited for shell hooks. */
   message: string;
+  /**
+   * Outcome recorded in the audit log instead of `message`, e.g. `ok` or
+   * `fail (exit 3)`. Set by shell hooks, whose `message` carries command
+   * output that must not reach the audit chain (readable over MCP).
+   */
+  auditStatus?: string;
 }
 
 interface HookRegistry {
@@ -158,10 +166,38 @@ function shellRunner(): { file: string; args: string[] } {
   return { file: "/bin/sh", args: ["-c"] };
 }
 
+/** Longest hook output (in UTF-16 code units) handed back to the caller. */
+const HOOK_OUTPUT_CAP = 1024;
+
+/** Strip control characters other than newline and tab, then cap the length. */
+function sanitizeHookOutput(text: string): string {
+  let clean = "";
+  for (const ch of text) {
+    const code = ch.codePointAt(0) ?? 0;
+    const isControl = code < 0x20 || (code >= 0x7f && code <= 0x9f);
+    if (isControl && ch !== "\n" && ch !== "\t") continue;
+    clean += ch;
+  }
+  return clean.length > HOOK_OUTPUT_CAP ? `${clean.slice(0, HOOK_OUTPUT_CAP)}...` : clean;
+}
+
+/**
+ * Audit status for a failed shell hook: the exit status only, never the
+ * command text, stdout or stderr (`err.message` carries all three).
+ */
+function shellFailureStatus(err: ExecFileException): string {
+  if (typeof err.code === "number") return `fail (exit ${err.code})`;
+  if (err.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") return "fail (output limit)";
+  if (err.killed) return "fail (timeout)";
+  if (err.signal) return `fail (signal ${err.signal})`;
+  return "fail (spawn error)";
+}
+
 function executeShell(command: string, payload: HookPayload): Promise<HookResult> {
   return new Promise((resolve) => {
+    // q-ring's own master keys never reach hook commands.
     const env = {
-      ...process.env,
+      ...withoutQringCredentials(process.env),
       QRING_HOOK_KEY: payload.key,
       QRING_HOOK_ACTION: payload.action,
       QRING_HOOK_SCOPE: payload.scope,
@@ -183,13 +219,15 @@ function executeShell(command: string, payload: HookPayload): Promise<HookResult
           resolve({
             hookId: "",
             success: false,
-            message: `Shell error: ${err.message}`,
+            message: sanitizeHookOutput(`Shell error: ${err.message}`.trim()),
+            auditStatus: shellFailureStatus(err),
           });
         } else {
           resolve({
             hookId: "",
             success: true,
-            message: (stdout ?? "").trim() || "OK",
+            message: sanitizeHookOutput((stdout ?? "").trim()) || "OK",
+            auditStatus: "ok",
           });
         }
       },
@@ -362,7 +400,7 @@ async function executeHook(
 }
 
 /**
- * Fire all matching hooks for a given payload. Fire-and-forget — never blocks
+ * Fire all matching hooks for a given payload. Fire-and-forget: never blocks
  * the caller on hook failures.
  */
 export async function fireHooks(
@@ -398,7 +436,10 @@ export async function fireHooks(
         key: payload.key,
         scope: payload.scope,
         source: payload.source,
-        detail: `hook:${r.hookId} ${r.success ? "ok" : "fail"} — ${r.message}`,
+        detail:
+          r.auditStatus !== undefined
+            ? `hook:${r.hookId} ${r.auditStatus}`
+            : `hook:${r.hookId} ${r.success ? "ok" : "fail"} - ${r.message}`,
       });
     } catch { /* never crash on audit logging */ }
   }
