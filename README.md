@@ -517,6 +517,8 @@ qring exec --profile restricted -- npm test
 2. **Credential-shaped names.** Without a manifest, only keys whose names read as credentials are injected (`…_KEY`, `…_TOKEN`, `…_SECRET`, `…_PASSWORD`, `…_URL`, `…_DSN`, `…_CREDENTIALS`, ...). The result names the keys it skipped. Declare a manifest to lift the rule.
 3. **Denylist, on every path.** A key whose name is not a plain environment variable name is never injected. Neither is one that steers what a program runs: `NODE_OPTIONS`, `LD_PRELOAD`, `PATH`, `GIT_*`, `MAKEFLAGS`, `TAR_OPTIONS`, `MAVEN_OPTS`, `CGO_*`, proxy and CA-bundle variables, and more. From the CLI you can still inject a process-control name deliberately with `--keys NAME`. The denylist is best effort; for agents the boundary is tiers 1 and 2.
 
+Set `policy.exec.mcpMaxProfile` (`restricted`, `ci` or `unrestricted`) in `.q-ring.json` to cap the `profile` an MCP caller may request; a looser request is refused and audited as `policy_deny`. Without the key an MCP caller may still pick any profile, and the CLI is never bound by it.
+
 ### Codebase Secret Scanner
 
 Migrating a legacy codebase? Quickly scan directories for hardcoded credentials using regex heuristics and Shannon entropy analysis.
@@ -636,6 +638,8 @@ qring mcp wrap --url https://mcp.example.com/mcp --auth-secret EXAMPLE_MCP_TOKEN
 # slices, see docs/threat-model.md; if redaction cannot be set up, results are withheld)
 qring mcp wrap --no-redact -- npx -y some-mcp-server
 ```
+
+A bearer token or `Authorization` header sent over plain `http://` to a non-loopback host is refused at startup unless you pass `--allow-insecure-auth` (the opt-in is audited); loopback stays allowed.
 
 **Wrap policy.** Govern the wrapped server from `.q-ring.json` — the same file, the same fail-closed engine:
 
@@ -1290,7 +1294,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the full guide (dev environment, conv
 
 ## Stability
 
-0.19 is the release candidate for 1.0. The CLI commands and flags, the MCP tool names and input schemas, the MCP resource URIs, the `.q-ring.json` format, the keyring record format, the environment variables, the exit codes and the `[QRING:REDACTED]` / `[QRING:REDACTED:<KEY>]` tokens are frozen; from 1.0 they change only as semver allows, and anything removed is deprecated with a warning for at least one minor first (silence the warnings with `QRING_SILENCE_DEPRECATIONS=1`). [docs/stability.md](docs/stability.md) lists exactly what is frozen, what stays experimental, what is deprecated in 0.19, and which versions receive fixes.
+0.19 is the release candidate for 1.0. The CLI commands and flags, the MCP tool names and input schemas, the MCP resource URIs, the `.q-ring.json` format, the keyring record format, the environment variables, the exit codes and the `[QRING:REDACTED]` / `[QRING:REDACTED:<KEY>]` tokens are frozen; from 1.0 they change only as semver allows, and anything removed is deprecated with a warning for at least one minor first (silence the warnings with `QRING_SILENCE_DEPRECATIONS=1`). [docs/stability.md](docs/stability.md) lists exactly what is frozen, what stays experimental, what is deprecated in 0.19 and 0.20, and which versions receive fixes.
 
 ## 🔒 Security
 

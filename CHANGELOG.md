@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.20.0] — 2026-12-13
+
 ### Added
 - **`policy.exec.mcpMaxProfile`: a ceiling on the exec profile an MCP caller
   may pick.** Set it in `.q-ring.json` to `"restricted"`, `"ci"` or
