@@ -193,6 +193,7 @@ export function registerSecurityCommands(program: Command): void {
           console.log(`    Max runtime:       ${e.maxRuntimeSeconds}s`);
         if (e.allowNetwork !== undefined)
           console.log(`    Allow network:     ${e.allowNetwork}`);
+        if (e.mcpMaxProfile) console.log(`    MCP max profile:   ${e.mcpMaxProfile}`);
       }
 
       if (summary.hasSecretPolicy) {

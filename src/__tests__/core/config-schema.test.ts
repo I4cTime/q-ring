@@ -64,9 +64,20 @@ describe(".q-ring.json policy validation (B3)", () => {
   it("fails closed: an invalid policy makes key-read checks throw (deny), not allow", () => {
     writePolicy({ mcp: { deniedKeys: "PROD_DB" } }); // should be an array
     // The important property: we do NOT fall through to { allowed: true }.
-    expect(() => checkKeyReadPolicy("ANYTHING", undefined, dir)).toThrow(
-      PolicyConfigError,
-    );
+    expect(() => checkKeyReadPolicy("ANYTHING", undefined, dir)).toThrow(PolicyConfigError);
+  });
+
+  it("accepts policy.exec.mcpMaxProfile for each built-in profile", () => {
+    for (const ceiling of ["restricted", "ci", "unrestricted"]) {
+      writePolicy({ exec: { mcpMaxProfile: ceiling } });
+      expect(loadPolicy(dir).exec?.mcpMaxProfile).toBe(ceiling);
+    }
+  });
+
+  it("fails closed on an unknown mcpMaxProfile value", () => {
+    writePolicy({ exec: { mcpMaxProfile: "restriced" } });
+    expect(() => loadPolicy(dir)).toThrow(PolicyConfigError);
+    expect(() => checkToolPolicy("exec_with_secrets", dir)).toThrow(PolicyConfigError);
   });
 
   it("recovers once the file is corrected (mtime-keyed re-evaluation)", () => {

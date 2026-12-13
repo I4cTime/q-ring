@@ -31,11 +31,18 @@ export function registerMcpCommands(program: Command): void {
       "q-ring key whose value is sent as `Authorization: Bearer …` to --url (audited read)",
     )
     .option(
+      "--allow-insecure-auth",
+      "Send --auth-secret or an Authorization header over plain http to a non-loopback host; the choice is audited",
+    )
+    .option(
       "--inherit-env",
       "Pass the full parent environment to the wrapped server (default: minimal safe env)",
     )
     .option("--no-redact", "Do not scrub known secret values from results")
-    .option("--label <label>", "Session label for audit events (default: the command line / url)")
+    .option(
+      "--label <label>",
+      "Session label for audit events (default: the command line / url origin)",
+    )
     .option(
       "--project-path <path>",
       "Project whose .q-ring.json policy governs the session (default: cwd)",
@@ -51,6 +58,7 @@ export function registerMcpCommands(program: Command): void {
           url: cmd.url,
           headers: cmd.header,
           authSecret: cmd.authSecret,
+          allowInsecureAuth: cmd.allowInsecureAuth === true,
           inheritEnv: cmd.inheritEnv === true,
           // commander turns --no-redact into redact:false; undefined → policy decides
           redact: cmd.redact === false ? false : undefined,

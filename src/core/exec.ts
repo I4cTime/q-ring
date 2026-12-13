@@ -10,6 +10,8 @@
  */
 
 import { spawn } from "node:child_process";
+import { accessSync, constants as fsConstants, realpathSync, statSync } from "node:fs";
+import { delimiter, join, resolve as resolvePath, sep } from "node:path";
 import {
   withoutQringCredentials,
   isProcessControlEnvName,
@@ -44,16 +46,28 @@ const BUILTIN_PROFILES: Record<string, ExecProfile> = {
   unrestricted: { name: "unrestricted" },
   restricted: {
     name: "restricted",
+    // Entries without a space are also matched against the resolved binary
+    // (see resolveCommandTarget): the basename after wrapper unwrapping, PATH
+    // lookup and symlink resolution, with version suffixes (python3.12,
+    // lua5.4) counted as the same command. Best effort, NOT a sandbox.
+    // prettier-ignore
     denyCommands: [
       // Network tools.
       "curl", "wget", "ssh", "scp", "nc", "netcat", "ncat",
       // Interpreters and shells: given the secret env vars, `python -c`,
       // `node -e`, `bash -c`, etc. can perform arbitrary network I/O and
-      // exfiltrate them, defeating allowNetwork. Denied by default in
-      // `restricted`; to run them with secrets use a custom profile in
-      // .q-ring.json, or the `ci` / `unrestricted` profile.
-      "python", "python2", "python3", "node", "deno", "bun",
-      "perl", "ruby", "php", "sh", "bash", "zsh",
+      // exfiltrate them, defeating allowNetwork. Denied in `restricted`; to
+      // run them with secrets use the `ci` or `unrestricted` profile (over
+      // MCP only up to the project's policy.exec.mcpMaxProfile ceiling).
+      "python", "python2", "python3", "pypy", "pypy3",
+      "node", "nodejs", "deno", "bun",
+      "perl", "ruby", "php", "lua", "luajit", "tclsh",
+      "awk", "gawk", "mawk", "nawk",
+      "sh", "bash", "zsh", "dash", "ksh", "fish", "csh", "tcsh",
+      "pwsh", "powershell",
+      // Command runners: run whatever they are handed (busybox carries a
+      // shell and network applets of its own).
+      "xargs", "busybox",
     ],
     maxRuntimeSeconds: 30,
     allowNetwork: false,
@@ -66,6 +80,29 @@ const BUILTIN_PROFILES: Record<string, ExecProfile> = {
     denyCommands: ["rm -rf /", "mkfs", "dd if="],
   },
 };
+
+/** Built-in profile names, least to most permissive. */
+export type ExecProfileName = "restricted" | "ci" | "unrestricted";
+
+/**
+ * Restriction order of the built-in profiles: restricted < ci < unrestricted.
+ * Runtime cap, network and deny list all loosen monotonically along it, so
+ * one ceiling value (policy.exec.mcpMaxProfile) is enough to bound a caller.
+ */
+const PROFILE_RANK: Record<ExecProfileName, number> = { restricted: 0, ci: 1, unrestricted: 2 };
+
+/** Rank of a built-in profile (0 = most restrictive). Unknown names throw. */
+export function profileRank(name: string): number {
+  if (!Object.hasOwn(PROFILE_RANK, name)) {
+    throw new Error(`Unknown exec profile "${name}"`);
+  }
+  return PROFILE_RANK[name as ExecProfileName];
+}
+
+/** True when `requested` is less restrictive than the `ceiling` profile. */
+export function profileExceeds(requested: string, ceiling: string): boolean {
+  return profileRank(requested) > profileRank(ceiling);
+}
 
 /**
  * Resolve an exec profile by name. An unknown name is an error: falling back
@@ -186,6 +223,337 @@ export function buildRedactionSet(entries: readonly RedactionEntry[]): Redaction
   }
 }
 
+// ── Command resolution (deny lists match the binary that really runs) ──
+
+/** Wrappers that run the command they are given; unwrapped before matching. */
+const WRAPPER_COMMANDS = new Set(["env", "busybox", "nice", "nohup", "timeout"]);
+/**
+ * Binaries that dispatch on argv[0]: a symlink to one runs the command it is
+ * named after (multi-call binaries, and version-manager shims such as mise's).
+ */
+const MULTICALL_BINARIES = new Set(["busybox", "toybox", "coreutils", "mise", "rtx", "volta-shim"]);
+/** At most this many wrappers are peeled; deeper nesting is reported. */
+export const MAX_UNWRAP_DEPTH = 4;
+
+export interface CommandTarget {
+  /** Basename of the binary that would run (lower case, `.exe` stripped). */
+  basename: string;
+  /** Resolved path of that binary, when it was found on disk. */
+  realPath?: string;
+  /** Wrapper commands peeled off, outermost first (e.g. ["env", "nice"]). */
+  unwrapped: string[];
+  /** `env -S` / `--split-string`: the real command hides inside one string. */
+  splitString?: boolean;
+  /** More than MAX_UNWRAP_DEPTH wrappers: the real command was not reached. */
+  depthExceeded?: boolean;
+}
+
+/** Last path component of a token, lower case, Windows `.exe` stripped. */
+function tokenBasename(token: string): string {
+  const base = token.split(/[\\/]/).pop() || token;
+  return base.replace(/\.exe$/i, "").toLowerCase();
+}
+
+function hasPathSeparator(token: string): boolean {
+  return token.includes("/") || token.includes(sep);
+}
+
+function isFile(p: string): boolean {
+  try {
+    return statSync(p).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/** What execvp would pick from PATH: the first executable regular file. */
+function isExecutableFile(p: string): boolean {
+  if (!isFile(p)) return false;
+  if (process.platform === "win32") return true;
+  try {
+    accessSync(p, fsConstants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function lookupOnPath(
+  name: string,
+  pathVar: string | undefined,
+  cwd: string,
+  pathExt: string | undefined,
+): string | undefined {
+  if (pathVar === undefined) return undefined;
+  const exts =
+    process.platform === "win32"
+      ? ["", ...(pathExt ?? ".COM;.EXE;.BAT;.CMD").split(";").filter(Boolean)]
+      : [""];
+  for (const dir of pathVar.split(delimiter)) {
+    // POSIX: an empty PATH entry means the current directory.
+    const base = resolvePath(cwd, dir === "" ? "." : dir);
+    for (const ext of exts) {
+      const candidate = join(base, name + ext);
+      if (isExecutableFile(candidate)) return candidate;
+    }
+  }
+  return undefined;
+}
+
+interface Identified {
+  /** Name as invoked (argv[0] basename). */
+  name: string;
+  /** Effective command name: the real binary, or the applet of a multi-call binary. */
+  basename: string;
+  realPath?: string;
+}
+
+function identify(
+  token: string,
+  ctx: { pathVar: string | undefined; cwd: string; pathExt: string | undefined },
+  argv0?: string,
+): Identified {
+  const name = tokenBasename(argv0 ?? token);
+  const file = hasPathSeparator(token)
+    ? isFile(resolvePath(ctx.cwd, token))
+      ? resolvePath(ctx.cwd, token)
+      : undefined
+    : lookupOnPath(token, ctx.pathVar, ctx.cwd, ctx.pathExt);
+  if (!file) return { name, basename: name };
+  let realPath: string;
+  try {
+    realPath = realpathSync(file);
+  } catch {
+    return { name, basename: name };
+  }
+  const real = tokenBasename(realPath);
+  // busybox and friends dispatch on argv[0]: `ls -> busybox` runs `ls`.
+  const basename = MULTICALL_BINARIES.has(real) && name !== real ? name : real;
+  return { name, basename, realPath };
+}
+
+/**
+ * Split a short-option cluster (`-iu NAME`, `-k5`). `withArg` names the
+ * letters that take an argument. Returns the letters seen, the argument (from
+ * the rest of the cluster or the next token) and how many tokens were used.
+ */
+function shortCluster(
+  token: string,
+  next: string | undefined,
+  withArg: string,
+): { letters: string; arg?: string; used: number } {
+  const body = token.slice(1);
+  for (let i = 0; i < body.length; i++) {
+    if (withArg.includes(body[i])) {
+      const inline = body.slice(i + 1);
+      return inline
+        ? { letters: body.slice(0, i + 1), arg: inline, used: 1 }
+        : { letters: body.slice(0, i + 1), arg: next, used: 2 };
+    }
+  }
+  return { letters: body, used: 1 };
+}
+
+type EnvUnwrap =
+  | { split: true }
+  | { split?: false; rest: string[]; pathVar?: string; cwd?: string; argv0?: string };
+
+/** GNU/BSD `env [OPTION]... [NAME=VALUE]... COMMAND [ARG]...` */
+function unwrapEnv(rest: string[]): EnvUnwrap {
+  let pathVar: string | undefined;
+  let cwd: string | undefined;
+  let argv0: string | undefined;
+  const longWithArg = ["--unset", "--chdir", "--argv0"];
+  let i = 0;
+  while (i < rest.length) {
+    const t = rest[i];
+    if (t === "--") {
+      i++;
+      break;
+    }
+    if (t === "-") {
+      i++;
+      continue;
+    }
+    if (t.startsWith("--")) {
+      const [opt, inline] = t.includes("=")
+        ? [t.slice(0, t.indexOf("=")), t.slice(t.indexOf("=") + 1)]
+        : [t, undefined];
+      if (opt === "--split-string") return { split: true };
+      if (longWithArg.includes(opt)) {
+        const arg = inline ?? rest[i + 1];
+        if (opt === "--chdir" && arg !== undefined) cwd = arg;
+        if (opt === "--argv0" && arg !== undefined) argv0 = arg;
+        i += inline === undefined ? 2 : 1;
+      } else {
+        i++;
+      }
+      continue;
+    }
+    if (t.startsWith("-")) {
+      // -u NAME, -C DIR, -P PATH (BSD), -a ARGV0, -S STRING; -i -0 -v flags.
+      const c = shortCluster(t, rest[i + 1], "uCPaS");
+      if (c.letters.includes("S")) return { split: true };
+      const last = c.letters[c.letters.length - 1];
+      if (c.arg !== undefined) {
+        if (last === "C") cwd = c.arg;
+        if (last === "P") pathVar = c.arg;
+        if (last === "a") argv0 = c.arg;
+      }
+      i += c.used;
+      continue;
+    }
+    const eq = t.indexOf("=");
+    if (eq > 0) {
+      // An assignment; PATH= changes where the command is looked up.
+      // env(1) applies assignments in order, so the last PATH= wins.
+      if (t.slice(0, eq) === "PATH") pathVar = t.slice(eq + 1);
+      i++;
+      continue;
+    }
+    break;
+  }
+  return { rest: rest.slice(i), pathVar, cwd, argv0 };
+}
+
+/** `nice [-n N | -N | --adjustment=N] COMMAND...` */
+function unwrapNice(rest: string[]): string[] {
+  let i = 0;
+  while (i < rest.length) {
+    const t = rest[i];
+    if (t === "--") return rest.slice(i + 1);
+    if (t === "--adjustment") i += 2;
+    else if (t.startsWith("--")) i++;
+    else if (t.startsWith("-") && t.length > 1) i += shortCluster(t, rest[i + 1], "n").used;
+    else break;
+  }
+  return rest.slice(i);
+}
+
+/** `nohup [--] COMMAND...` */
+function unwrapNohup(rest: string[]): string[] {
+  return rest[0] === "--" ? rest.slice(1) : rest;
+}
+
+/** `timeout [OPTION]... DURATION COMMAND...` */
+function unwrapTimeout(rest: string[]): string[] {
+  let i = 0;
+  while (i < rest.length) {
+    const t = rest[i];
+    if (t === "--") {
+      i++;
+      break;
+    }
+    if (t === "--kill-after" || t === "--signal") i += 2;
+    else if (t.startsWith("--")) i++;
+    else if (t.startsWith("-") && t.length > 1) i += shortCluster(t, rest[i + 1], "ks").used;
+    else break;
+  }
+  // Then one duration token.
+  return rest.slice(i + 1);
+}
+
+/**
+ * Work out which binary `command args` would really run, without spawning:
+ * unwrap `env` (options, NAME=value assignments), `busybox <applet>`, `nice`,
+ * `nohup` and `timeout <duration>` (at most MAX_UNWRAP_DEPTH levels), look a
+ * bare name up on PATH (first executable match), resolve symlinks with
+ * realpathSync, and take the basename. A name that is not found on disk keeps
+ * its raw basename. `env -S` sets `splitString`, since the command it runs is
+ * hidden inside one string. Never throws.
+ */
+export function resolveCommandTarget(
+  command: string,
+  args: string[],
+  env: NodeJS.ProcessEnv = process.env,
+): CommandTarget {
+  try {
+    const ctx = {
+      pathVar:
+        env.PATH ??
+        env.Path ??
+        (process.platform === "win32" ? undefined : "/usr/local/bin:/usr/bin:/bin"),
+      cwd: process.cwd(),
+      pathExt: env.PATHEXT,
+    };
+    const unwrapped: string[] = [];
+    let tokens = [command, ...args];
+    let argv0: string | undefined;
+    // After `busybox`, the next token is an applet name, not a PATH lookup.
+    let applet = false;
+
+    for (;;) {
+      const head = tokens[0] ?? "";
+      const id: Identified = applet
+        ? { name: tokenBasename(head), basename: tokenBasename(head) }
+        : identify(head, ctx, argv0);
+      argv0 = undefined;
+      applet = false;
+      const result: CommandTarget = {
+        basename: id.basename,
+        ...(id.realPath ? { realPath: id.realPath } : {}),
+        unwrapped,
+      };
+      const wrapper = WRAPPER_COMMANDS.has(id.basename)
+        ? id.basename
+        : WRAPPER_COMMANDS.has(id.name)
+          ? id.name
+          : undefined;
+      if (!wrapper) return result;
+      if (unwrapped.length >= MAX_UNWRAP_DEPTH) return { ...result, depthExceeded: true };
+
+      const rest = tokens.slice(1);
+      let next: string[];
+      switch (wrapper) {
+        case "env": {
+          const e = unwrapEnv(rest);
+          if (e.split) return { ...result, splitString: true };
+          if (e.pathVar !== undefined) ctx.pathVar = e.pathVar;
+          if (e.cwd !== undefined) ctx.cwd = resolvePath(ctx.cwd, e.cwd);
+          argv0 = e.argv0;
+          next = e.rest;
+          break;
+        }
+        case "busybox":
+          // `busybox --list` and friends: busybox itself is the command.
+          if (rest[0] === undefined || rest[0].startsWith("-")) return result;
+          applet = true;
+          next = rest;
+          break;
+        case "nice":
+          next = unwrapNice(rest);
+          break;
+        case "nohup":
+          next = unwrapNohup(rest);
+          break;
+        default:
+          next = unwrapTimeout(rest);
+      }
+      // A wrapper with nothing to run (`env` alone prints the environment).
+      if (next.length === 0) return result;
+      unwrapped.push(wrapper);
+      tokens = next;
+    }
+  } catch {
+    return { basename: tokenBasename(command), unwrapped: [] };
+  }
+}
+
+/**
+ * Does a profile deny entry name this resolved basename? Only single-word
+ * entries take part. Equal (case-insensitive), or the entry plus a version
+ * suffix (python3.12, node22, pypy3, lua5.4); `nodejs` counts as `node`.
+ */
+function denyEntryMatchesBasename(entry: string, basename: string): boolean {
+  if (/\s/.test(entry) || !entry) return false;
+  const e = entry.toLowerCase();
+  const b = basename.toLowerCase();
+  if (b === e) return true;
+  if (e === "node" && b === "nodejs") return true;
+  const escaped = e.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`^${escaped}\\d*(\\.\\d+)*$`).test(b);
+}
+
 /**
  * Enforce the exec policy and profile allow/deny lists for a command.
  * Shared by `qring exec` (scope-wide injection) and `qring run` (declared-only
@@ -205,8 +573,29 @@ export function enforceExecPolicy(
   }
 
   if (profile.denyCommands) {
+    // First net: the binary that would really run, after unwrapping
+    // wrappers, PATH lookup and symlink resolution.
+    const target = resolveCommandTarget(command, args);
+    if (target.splitString) {
+      throw new Error(`Exec profile "${profile.name}" denies "env -S"`);
+    }
+    if (target.depthExceeded) {
+      throw new Error(
+        `Exec profile "${profile.name}" denies more than ${MAX_UNWRAP_DEPTH} nested wrapper commands (resolved from "${command}")`,
+      );
+    }
+    const byBinary = profile.denyCommands.find((d) => denyEntryMatchesBasename(d, target.basename));
+    if (byBinary) {
+      throw new Error(
+        `Exec profile "${profile.name}" denies command "${target.basename}" (resolved from "${command}")`,
+      );
+    }
+    // Second net: the joined command line, word or path boundaries.
     const denied = profile.denyCommands.find((d) => {
-      const pattern = new RegExp(`(^|[\\s/])${d.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(\\s|$)`, "i");
+      const pattern = new RegExp(
+        `(^|[\\s/])${d.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(\\s|$)`,
+        "i",
+      );
       return pattern.test(fullCommand);
     });
     if (denied) {
@@ -273,9 +662,7 @@ export async function execCommand(opts: ExecOptions): Promise<ExecResult> {
   }
 
   if (opts.tags?.length) {
-    entries = entries.filter((e) =>
-      opts.tags!.some((t) => e.envelope?.meta.tags?.includes(t)),
-    );
+    entries = entries.filter((e) => opts.tags!.some((t) => e.envelope?.meta.tags?.includes(t)));
   }
 
   // A secret named NODE_OPTIONS, LD_PRELOAD, PATH, BASH_ENV, ... is code
@@ -390,6 +777,12 @@ export interface SpawnRedactedOptions {
   projectPath?: string;
 }
 
+/** Binaries treated as network tools when a profile disallows network access. */
+// prettier-ignore
+const NETWORK_TOOLS = new Set([
+  "curl", "wget", "ping", "nc", "netcat", "ssh", "telnet", "ftp", "dig", "nslookup",
+]);
+
 /**
  * Spawn a child process with a fully-composed environment, enforcing the
  * profile's network restriction and runtime limit, and redacting known
@@ -402,17 +795,14 @@ export function spawnRedacted(opts: SpawnRedactedOptions): Promise<ExecResult> {
   const maxRuntime = profile.maxRuntimeSeconds ?? getExecMaxRuntime(opts.projectPath);
 
   return new Promise((resolve, reject) => {
-    // Enforce network restrictions for profiles that disallow network access.
-    const networkTools = new Set([
-      "curl", "wget", "ping", "nc", "netcat", "ssh", "telnet", "ftp", "dig", "nslookup",
-    ]);
+    // Compare on the binary that would really run (wrappers unwrapped, PATH
+    // lookup and symlinks resolved, as the child's PATH sees it), so
+    // /usr/bin/curl, `env curl` and a symlink to curl are all caught.
+    // (Interpreter-based egress, python -c or node -e, is out of scope here;
+    // this is best-effort, not a sandbox.)
+    const commandBase = resolveCommandTarget(opts.command, opts.args, envMap).basename;
 
-    // Compare on the command basename so absolute paths like /usr/bin/curl are
-    // still caught. (Interpreter-based egress — python -c, node -e — is out of
-    // scope here; this is best-effort, not a hard sandbox.)
-    const commandBase = opts.command.split(/[\\/]/).pop() ?? opts.command;
-
-    if (profile.allowNetwork === false && networkTools.has(commandBase)) {
+    if (profile.allowNetwork === false && NETWORK_TOOLS.has(commandBase)) {
       const msg = `[QRING] Execution blocked: network access is disabled for profile "${profile.name}", command "${opts.command}" is considered network-related`;
       if (opts.captureOutput) {
         return resolve({ code: 126, stdout: "", stderr: msg });
@@ -472,7 +862,11 @@ export function spawnRedacted(opts: SpawnRedactedOptions): Promise<ExecResult> {
     child.on("close", (code) => {
       if (timer) clearTimeout(timer);
       if (timedOut) {
-        resolve({ code: 124, stdout: stdoutStr, stderr: stderrStr + `\n[QRING] Process killed: exceeded ${maxRuntime}s runtime limit` });
+        resolve({
+          code: 124,
+          stdout: stdoutStr,
+          stderr: stderrStr + `\n[QRING] Process killed: exceeded ${maxRuntime}s runtime limit`,
+        });
       } else {
         resolve({ code: code ?? 0, stdout: stdoutStr, stderr: stderrStr });
       }

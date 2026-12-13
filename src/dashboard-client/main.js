@@ -338,6 +338,7 @@ function PolicyCard({ snap }) {
       <${Row} label="Tags needing a rotation format" value=${c.requireRotationFormatForTags} mode="require" />
       ${p.maxTtlSeconds ? html`<${Row} label="Max TTL" value=${fmtDuration(p.maxTtlSeconds)} mode="limit" />` : null}
       ${p.maxRuntimeSeconds ? html`<${Row} label="Max exec runtime" value=${fmtDuration(p.maxRuntimeSeconds)} mode="limit" />` : null}
+      ${p.mcpMaxProfile ? html`<${Row} label="MCP exec profile ceiling" value=${p.mcpMaxProfile} mode="limit" />` : null}
     </ul>
   <//>`;
 }

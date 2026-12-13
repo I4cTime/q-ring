@@ -65,7 +65,9 @@ telemetry).
   (`process.env`) and a tamper-evident record of everything the agent
   asked the wrapped server to do. Tool descriptions pass through
   unmodified — a poisoned description reaches the host exactly as it
-  would without the airlock.
+  would without the airlock. Over HTTP, `wrap` refuses to send a bearer
+  token or `Authorization` header over plain `http://` to a non-loopback
+  host; `--allow-insecure-auth` overrides that, and the override is audited.
 - **v0.17.5 narrows that.** Results (tool output, resource contents,
   prompt messages) are scrubbed of secret *values the ring knows about*
   before they reach the transcript, and `policy.wrap` gates which wrapped
@@ -179,7 +181,9 @@ keychain the same way q-ring does; no local tool changes that.
 - Profiles gate what may run: `restricted` denies network tools *and*
   interpreters/shells (`python`, `node`, `sh`, …), because
   `python -c '…'` is a network tool. `ci` and `unrestricted` widen
-  this deliberately; custom profiles live in `.q-ring.json`.
+  this deliberately. There are three built-in profiles (`restricted`,
+  `ci`, `unrestricted`); the project tunes them through `policy.exec`
+  (`allowCommands`, `denyCommands`, `maxRuntimeSeconds`, `mcpMaxProfile`).
 - For an MCP caller, what `exec_with_secrets` injects is bounded in tiers:
   - when `.q-ring.json` declares `secrets`, only those keys (read from the
     pinned policy root), so a key an agent planted with `set_secret` is
@@ -202,7 +206,13 @@ keychain the same way q-ring does; no local tool changes that.
   still do anything an allowed binary can do, and a caller who controls
   its arguments can get code execution through the binary itself
   (`git -c core.pager=…`, `make -f …`, `npm run …`). The name denylist
-  closes the environment-variable route only. Redaction is best-effort
+  closes the environment-variable route only. The `restricted` deny list is
+  matched against the binary that would really run (resolved through `PATH`
+  and symlinks, version suffixes counted, `env`, `busybox`, `nice`, `nohup`
+  and `timeout` unwrapped), so renaming or wrapping `python3` no longer
+  helps. Wrappers it does not know (`stdbuf`, `setsid`, `sudo`, `find -exec`)
+  and shells it does not list (`ash`, `mksh`, `yash`) are caught only by the
+  command-line regex, so the statement above stands. Redaction is best-effort
   against *known* values — it cannot mask a secret the child encrypts,
   compresses, or re-encodes in a form other than the ones above, or
   prints fewer than 16 characters of. Values over 256 chars are not

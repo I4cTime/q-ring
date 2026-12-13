@@ -3,11 +3,11 @@ import { toolAnnotations } from "../tool-annotations.js";
 import { z } from "zod";
 import { listSecrets } from "../../core/keyring.js";
 import { runHealthScan } from "../../core/agent.js";
-import { queryAudit, AGENT_HIDDEN_ACTIONS } from "../../core/observer.js";
-import { execCommand } from "../../core/exec.js";
+import { queryAudit, logAudit, AGENT_HIDDEN_ACTIONS } from "../../core/observer.js";
+import { execCommand, profileExceeds } from "../../core/exec.js";
 import { scanCodebase } from "../../core/scan.js";
 import { lintFiles } from "../../core/linter.js";
-import { checkExecPolicy } from "../../core/policy.js";
+import { checkExecPolicy, loadPolicy } from "../../core/policy.js";
 import { text, opts, enforceToolPolicy, commonSchemas } from "./_shared.js";
 
 const { teamId, orgId, scope, projectPath } = commonSchemas;
@@ -48,9 +48,8 @@ export function registerToolingTools(server: McpServer): void {
       profile: z
         .enum(["unrestricted", "restricted", "ci"])
         .optional()
-        .default("restricted")
         .describe(
-          "Exec sandbox profile. 'restricted' (default) denies network-tool binaries (curl, wget, ssh, scp, nc, netcat, ncat) AND common interpreters/shells (python, node, deno, bun, perl, ruby, php, sh, bash, zsh) — since those could otherwise egress the injected secrets — strips proxy env vars, and caps runtime at 30s. It still is NOT a real OS sandbox (it does not restrict PATH, and some allowed binary could in principle make network calls); for genuinely untrusted commands use OS-level isolation (containers, network namespaces). 'ci' allows network and interpreters with a 300s cap and blocks a few destructive commands; 'unrestricted' inherits the full server environment. Define a custom profile in .q-ring.json to allow specific interpreters with secrets.",
+          "Exec profile. 'restricted' (the default) denies network-tool binaries (curl, wget, ssh, scp, nc, netcat, ncat), interpreters and shells (python, pypy, node, deno, bun, perl, ruby, php, lua, tclsh, awk, sh, bash, zsh, dash, ksh, fish, csh, pwsh, ...) and command runners (xargs, busybox), since those could otherwise egress the injected secrets; it matches the binary that would really run (PATH lookup, symlinks resolved, version suffixes like python3.12, and env/busybox/nice/nohup/timeout unwrapped; `env -S` is refused), strips proxy env vars, and caps runtime at 30s. It is still NOT a sandbox (some allowed binary could in principle make network calls); for genuinely untrusted commands use OS-level isolation (containers, network namespaces). 'ci' allows network and interpreters with a 300s cap and blocks a few destructive commands; 'unrestricted' inherits the full server environment. The project's `policy.exec.mcpMaxProfile` in .q-ring.json sets the least restrictive profile allowed here (order: restricted < ci < unrestricted): a looser `profile` is refused (Policy Denied), and when `profile` is omitted the default is restricted regardless of the ceiling. To run interpreters with secrets, use 'ci' or 'unrestricted' within that ceiling.",
         ),
       scope,
       projectPath,
@@ -67,13 +66,34 @@ export function registerToolingTools(server: McpServer): void {
         return text(`Policy Denied: ${execBlock.reason}`, true);
       }
 
+      // policy.exec.mcpMaxProfile is the least restrictive profile an agent
+      // may pick. It only refuses looser requests: an omitted profile still
+      // runs restricted, so raising the ceiling never loosens the default.
+      // The CLI (`qring exec --profile`, `qring run`) is the operator and is
+      // not bound by it.
+      const ceiling = loadPolicy(params.projectPath).exec?.mcpMaxProfile;
+      if (ceiling && params.profile && profileExceeds(params.profile, ceiling)) {
+        const reason = `exec profile "${params.profile}" is less restrictive than policy.exec.mcpMaxProfile "${ceiling}"`;
+        logAudit({
+          action: "policy_deny",
+          source: "mcp",
+          detail: `exec_with_secrets refused: ${reason}`,
+        });
+        // Same plain-text shape as the other denials in this tool.
+        return text(
+          `Policy Denied: ${reason} (source: .q-ring.json policy.exec.mcpMaxProfile)`,
+          true,
+        );
+      }
+      const profile = params.profile ?? "restricted";
+
       try {
         const result = await execCommand({
           command: params.command,
           args: params.args ?? [],
           keys: params.keys,
           tags: params.tags,
-          profile: params.profile,
+          profile,
           scope: params.scope,
           projectPath: params.projectPath,
           source: "mcp",

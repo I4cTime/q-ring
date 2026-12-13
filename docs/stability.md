@@ -128,7 +128,7 @@ frozen; help text is not.
 | `qring canary alert disable` | `<id>` | - | - |
 | `qring canary alert test` | `[id]` | - | `--json` |
 | `qring mcp` | - | - | - |
-| `qring mcp wrap` | `[command...]` | - | `--url <url>`<br>`--header <name:value>`<br>`--auth-secret <KEY>`<br>`--inherit-env`<br>`--no-redact`<br>`--label <label>`<br>`--project-path <path>` |
+| `qring mcp wrap` | `[command...]` | - | `--url <url>`<br>`--header <name:value>`<br>`--auth-secret <KEY>`<br>`--allow-insecure-auth`<br>`--inherit-env`<br>`--no-redact`<br>`--label <label>`<br>`--project-path <path>` |
 | `qring mcp approve` | `<tool>` | - | `--for <seconds>`<br>`--reason <text>`<br>`--revoke`<br>`--project-path <path>` |
 | `qring mcp approvals` | - | - | `--project-path <path>`<br>`--json` |
 | `qring doctor` | - | - | `--project-path <path>`<br>`--json` |
@@ -251,7 +251,7 @@ engine fails closed. The frozen schema:
 | Block | Keys |
 | --- | --- |
 | `policy.mcp` | `allowTools`, `denyTools`, `readableKeys`, `deniedKeys`, `deniedTags` (string arrays) |
-| `policy.exec` | `allowCommands`, `denyCommands` (string arrays), `maxRuntimeSeconds` (number), `allowNetwork` (boolean) |
+| `policy.exec` | `allowCommands`, `denyCommands` (string arrays), `maxRuntimeSeconds` (number), `allowNetwork` (boolean), `mcpMaxProfile` (`"restricted" | "ci" | "unrestricted"`, added in 0.20) |
 | `policy.secrets` | `requireApprovalForTags`, `requireRotationFormatForTags` (string arrays), `maxTtlSeconds` (number) |
 | `policy.wrap` | `allowTools`, `denyTools`, `approveTools` (string arrays, `*` globs), `rateLimit` (`{ maxCalls: positive int, perSeconds: positive number }`), `toolRateLimits` (tool → rate limit), `redactResults` (boolean) |
 
