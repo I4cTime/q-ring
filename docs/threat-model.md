@@ -128,7 +128,10 @@ keychain the same way q-ring does; no local tool changes that.
   project B (v0.14).
   The signing key lives in the OS keyring (`qring-approvals`), not in a
   file beside the registry; without a keyring q-ring falls back to a
-  `0600` file, warns once, and `qring doctor` flags it.
+  `0600` file, warns once, and `qring doctor` flags it. Verification
+  accepts both keys, so a grant made from a keyring-less shell (SSH,
+  tmux with no session bus) verifies on the desktop too: the keyring
+  protects the key only when every context that grants approvals has it.
 - Bulk paths (`export_secrets`, `teleport_pack`) and entanglement
   writes go through the same key-level policy checks — entanglement
   can no longer be used as a policy-bypass write primitive (v0.14).

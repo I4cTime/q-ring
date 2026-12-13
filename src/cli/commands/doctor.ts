@@ -176,7 +176,9 @@ function checkApprovalKey(): CheckResult {
     };
   }
   if (status.location === "keyring") {
-    // A stale .approval-key beside a keyring key is a leftover secret on disk.
+    // A .approval-key beside a keyring key is a second signing key on disk,
+    // written by a keyring-less shell (or a raced migration). Grants signed
+    // with it still verify, so it stays; warn because it is forgeable.
     return { name, status: status.leftoverFile ? "warn" : "ok", detail: status.detail };
   }
   if (status.location === "file") {

@@ -217,6 +217,73 @@ describe("approval HMAC key storage (#151)", () => {
     );
   });
 
+  it("a grant signed in a keyring-less shell verifies once the keyring is back", () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    // Desktop process: the key K1 lives in the keyring.
+    grantApproval("DESKTOP", "global", GLOBAL, 3600);
+    const keyringK1 = keyringKey();
+    expect(keyringK1).toMatch(/^[0-9a-f]{64}$/);
+
+    // SSH / tmux shell with no session bus: signs with a new file key K2.
+    resetApprovalKeyCache();
+    setKeyringUnavailable(new Error("no Secret Service"));
+    grantApproval("API_KEY", "global", GLOBAL, 3600);
+    const fileK2 = readFileSync(keyFile(), "utf8").trim();
+    expect(fileK2).not.toBe(keyringK1);
+
+    // The MCP server on the desktop (keyring up, fresh process) honours it.
+    setKeyringUnavailable(null);
+    resetApprovalKeyCache();
+    expect(hasApproval("API_KEY", "global", GLOBAL)).toBe(true);
+    expect(hasApproval("DESKTOP", "global", GLOBAL)).toBe(true);
+    expect(listApprovals().every((a) => !a.tampered)).toBe(true);
+    // The keyring key is not replaced and the file stays, since it signs live grants.
+    expect(keyringKey()).toBe(keyringK1);
+    expect(existsSync(keyFile())).toBe(true);
+    expect(approvalKeyStatus().leftoverFile).toBe(true);
+  });
+
+  it("a long-running server sees a file key created after it resolved its own key", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    // The server resolves K1 from the keyring and caches it.
+    grantApproval("DESKTOP", "global", GLOBAL, 3600);
+    expect(hasApproval("DESKTOP", "global", GLOBAL)).toBe(true);
+
+    // A separate process (a fresh module instance, so a cold key cache) with
+    // no keyring grants with a new file key.
+    vi.resetModules();
+    const shell = await import("../../core/approval.js");
+    setKeyringUnavailable(new Error("no Secret Service"));
+    shell.grantApproval("API_KEY", "global", GLOBAL, 3600);
+    setKeyringUnavailable(null);
+    expect(existsSync(keyFile())).toBe(true);
+    expect(readFileSync(keyFile(), "utf8").trim()).not.toBe(keyringKey());
+
+    // The server, cache untouched, verifies it because the file is re-read.
+    expect(hasApproval("API_KEY", "global", GLOBAL)).toBe(true);
+  });
+
+  it("a keyring-signed grant does not verify in a keyring-less shell after a clean migration (no file holds the key)", () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    // Pre-0.20 file key, migrated cleanly into the keyring: the file is gone.
+    writeFileSync(keyFile(), "c".repeat(64), { mode: 0o600 });
+    grantApproval("API_KEY", "global", GLOBAL, 3600);
+    expect(keyringKey()).toBe("c".repeat(64));
+    expect(existsSync(keyFile())).toBe(false);
+
+    // A keyring-less shell cannot read K1 and mints its own file key, so the
+    // desktop grant does not verify there (defence in depth needs the keyring
+    // in every context that checks approvals).
+    resetApprovalKeyCache();
+    setKeyringUnavailable(new Error("no Secret Service"));
+    expect(hasApproval("API_KEY", "global", GLOBAL)).toBe(false);
+
+    // When the file does hold K1 (a migration that left it), the grant verifies.
+    writeFileSync(keyFile(), "c".repeat(64), { mode: 0o600 });
+    resetApprovalKeyCache();
+    expect(hasApproval("API_KEY", "global", GLOBAL)).toBe(true);
+  });
+
   it("approvalKeyStatus reports keyring / file / none without creating a key", () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
 

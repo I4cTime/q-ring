@@ -20,7 +20,12 @@ export function registerSecurityCommands(program: Command): void {
     .option("-g, --global", "Global scope")
     .option("-p, --project", "Project scope")
     .option("--project-path <path>", "Explicit project path")
-    .option("--for <seconds>", "Duration of approval in seconds", parseInt, 3600)
+    .option(
+      "--for <seconds>",
+      "Duration of approval in seconds",
+      (v: string) => parseInt(v, 10),
+      3600,
+    )
     .option("--reason <text>", "Reason for granting approval")
     .option("--revoke", "Revoke an existing approval")
     .option("--list", "List all approvals")

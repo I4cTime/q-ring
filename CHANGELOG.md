@@ -102,13 +102,18 @@ All notable changes to this project will be documented in this file.
   On a host without a keyring the file path still works and prints one line
   to stderr, `q-ring: approval key: OS keyring unavailable, using
   <configDir>/.approval-key (grants can be forged by any process running as
-  this user)`. Refs #151.
+  this user)`. A shell without a keyring (SSH, or tmux with no session bus)
+  still signs with the file, and such grants verify everywhere, because
+  verification accepts both the keyring key and the file key. The defence in
+  depth therefore holds only when every context that grants approvals has the
+  keyring. Refs #151.
 
 ### Changed
 - **`qring doctor` checks the approval key.** The new `approval key` check is
   ok when the key is "in OS keyring", warns when it still depends on the file
-  (keyring unavailable, a file not yet migrated, or a stale leftover file next
-  to a keyring key), and fails when the file exists but cannot be read.
+  (keyring unavailable, a file not yet migrated, or a key file next to a
+  keyring key, left by a keyring-less shell, whose grants still verify), and
+  fails when the file exists but cannot be read.
 - **Node.js floor raised to 24.** `engines.node` is now `>=24` (it was `>=18`
   since the first release). Node 18 and 20 are end of life, the HTTP transport's
   `@hono/node-server` already needed 20, and Claude Desktop runs MCP bundles on

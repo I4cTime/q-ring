@@ -151,6 +151,25 @@ describe("qring doctor approval key check", () => {
     );
   });
 
+  it("warns on a key file left beside the keyring key, and says its grants still verify", async () => {
+    // Desktop: the key goes into the keyring.
+    grantApproval("API_KEY", "global", globalService(), 3600);
+    // A shell with no keyring signs with a new file key.
+    resetApprovalKeyCache();
+    setKeyringUnavailable(new Error("no Secret Service"));
+    grantApproval("OTHER", "global", globalService(), 3600);
+    setKeyringUnavailable(null);
+    resetApprovalKeyCache();
+
+    const check = await approvalKeyCheck();
+    expect(check.status).toBe("warn");
+    expect(check.detail).toBe(
+      `in OS keyring; file-leftover: ${join(configDir, ".approval-key")} also holds a key, ` +
+        "created by a shell without a keyring (or a raced migration); grants signed with it still verify",
+    );
+    expect(check.detail).not.toContain("delete");
+  });
+
   it("fails when the key file exists but cannot be read", async () => {
     mkdirSync(join(configDir, ".approval-key"));
     const check = await approvalKeyCheck();

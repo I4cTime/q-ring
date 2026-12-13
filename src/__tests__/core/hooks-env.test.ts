@@ -1,9 +1,18 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+
+// fireHooks -> logAudit writes the audit anchor to the keyring; keep it in the
+// fake so a run never touches the developer's real qring-audit-chain entry.
+vi.mock("@napi-rs/keyring", async () => {
+  const fake = await import("../helpers/fake-keyring.js");
+  return { Entry: fake.FakeEntry, findCredentials: fake.findCredentials };
+});
+
 import { registerHook, fireHooks, type HookEntry } from "../../core/hooks.js";
 import { queryAudit } from "../../core/observer.js";
+import { resetFakeKeyring } from "../helpers/fake-keyring.js";
 
 const MASTER_KEY = "test-master-key";
 const MEMORY_KEY = "test-memory-key";
@@ -15,6 +24,7 @@ let savedFile: string | undefined;
 let savedMemory: string | undefined;
 
 beforeEach(() => {
+  resetFakeKeyring();
   configDir = mkdtempSync(join(tmpdir(), "qring-hook-env-cfg-"));
   auditDir = mkdtempSync(join(tmpdir(), "qring-hook-env-audit-"));
   process.env.QRING_CONFIG_DIR = configDir;

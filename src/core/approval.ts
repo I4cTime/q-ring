@@ -52,16 +52,23 @@ interface ApprovalRegistry {
 // use with a working keyring that file is imported (written, read back) and
 // then deleted, so existing grants keep verifying. With no keyring the file
 // path keeps working, with a one-time stderr warning.
+//
+// A shell without a keyring (SSH, tmux with no session bus, a locked store)
+// therefore signs with the file key while a desktop process signs with the
+// keyring key. Verification accepts every key present (see candidateSecrets),
+// so a grant made in either context verifies in the other.
 const APPROVAL_KEYRING_SERVICE = "qring-approvals";
 const APPROVAL_KEY_ACCOUNT = "hmac-key";
 const APPROVAL_KEY_FILE = ".approval-key";
 
 let keyCache: { dir: string; secret: string } | null = null;
+let candidateCache: { dir: string; secrets: string[] } | null = null;
 let warnedFileFallback = false;
 
-/** Forget the cached approval key and the one-time warning (for tests). */
+/** Forget the cached approval keys and the one-time warning (for tests). */
 export function resetApprovalKeyCache(): void {
   keyCache = null;
+  candidateCache = null;
   warnedFileFallback = false;
 }
 
@@ -146,12 +153,57 @@ function getHmacSecret(): string {
   return secret;
 }
 
+/** The keyring key, or null when the keyring is unreadable or empty. */
+function readKeyringSecret(): string | null {
+  try {
+    return new Entry(APPROVAL_KEYRING_SERVICE, APPROVAL_KEY_ACCOUNT).getPassword()?.trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+/** The key file for verification: an unreadable file counts as absent. */
+function readKeyFileQuietly(path: string): string | null {
+  try {
+    return readKeyFile(path);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Every key a grant may have been signed with, de-duplicated: the signing key
+ * this process resolved, the keyring key (if readable) and the key file (if
+ * present and non-empty). The signing key and the keyring read are cached per
+ * process; the file is read on every call, because a keyring-less shell can
+ * create it after a long-running MCP server resolved its key.
+ */
+function candidateSecrets(): string[] {
+  const dir = configDir();
+  if (!candidateCache || candidateCache.dir !== dir) {
+    const signing = getHmacSecret();
+    const fromKeyring = readKeyringSecret();
+    candidateCache = {
+      dir,
+      secrets: fromKeyring && fromKeyring !== signing ? [signing, fromKeyring] : [signing],
+    };
+  }
+  const fromFile = readKeyFileQuietly(approvalKeyFilePath(dir));
+  if (fromFile && !candidateCache.secrets.includes(fromFile)) {
+    return [...candidateCache.secrets, fromFile];
+  }
+  return candidateCache.secrets;
+}
+
 export interface ApprovalKeyStatus {
   location: "keyring" | "file" | "none";
   detail: string;
   /** False when the keyring threw on read (no Secret Service, locked store). */
   keyringAvailable: boolean;
-  /** A key file still sits beside a keyring key (a failed or raced migration). */
+  /**
+   * A key file still sits beside a keyring key: a keyring-less shell created
+   * it, or a migration raced. Grants signed with it still verify.
+   */
   leftoverFile: boolean;
 }
 
@@ -176,7 +228,8 @@ export function approvalKeyStatus(): ApprovalKeyStatus {
       keyringAvailable: true,
       leftoverFile: fileHasKey,
       detail: fileHasKey
-        ? `in OS keyring; file-leftover: a stale ${path} still exists, delete it`
+        ? `in OS keyring; file-leftover: ${path} also holds a key, created by a shell ` +
+          "without a keyring (or a raced migration); grants signed with it still verify"
         : "in OS keyring",
     };
   }
@@ -198,7 +251,7 @@ export function approvalKeyStatus(): ApprovalKeyStatus {
   };
 }
 
-function computeHmac(entry: Omit<ApprovalEntry, "hmac">): string {
+function computeHmac(entry: Omit<ApprovalEntry, "hmac">, secret: string): string {
   // Include every persisted field so workspace/sessionId bindings stay
   // tamper-evident even if they are only surfaced informationally today.
   const payload = [
@@ -213,19 +266,21 @@ function computeHmac(entry: Omit<ApprovalEntry, "hmac">): string {
     entry.workspace ?? "",
     entry.sessionId ?? "",
   ].join("|");
-  return createHmac("sha256", getHmacSecret()).update(payload).digest("hex");
+  return createHmac("sha256", secret).update(payload).digest("hex");
 }
 
+/** True when the entry's HMAC matches under any key in candidateSecrets(). */
 function verifyHmac(entry: ApprovalEntry): boolean {
-  const expected = computeHmac(entry);
-  const a = Buffer.from(expected, "utf8");
   const b = Buffer.from(entry.hmac, "utf8");
-  if (a.length !== b.length) return false;
-  try {
-    return timingSafeEqual(a, b);
-  } catch {
-    return false;
-  }
+  return candidateSecrets().some((secret) => {
+    const a = Buffer.from(computeHmac(entry, secret), "utf8");
+    if (a.length !== b.length) return false;
+    try {
+      return timingSafeEqual(a, b);
+    } catch {
+      return false;
+    }
+  });
 }
 
 function getRegistryPath(): string {
@@ -283,7 +338,7 @@ export function grantApproval(
     sessionId: grantOpts.sessionId,
   };
 
-  const entry: ApprovalEntry = { ...partial, hmac: computeHmac(partial) };
+  const entry: ApprovalEntry = { ...partial, hmac: computeHmac(partial, getHmacSecret()) };
 
   const existingIdx = registry.approvals.findIndex(
     (a) => a.key === key && a.scope === scope && a.service === service,
