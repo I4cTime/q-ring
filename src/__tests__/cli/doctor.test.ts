@@ -14,7 +14,8 @@ import { clearPolicyCache } from "../../core/policy.js";
 import { createEnvelope } from "../../core/envelope.js";
 import { globalService } from "../../core/scope.js";
 import { queryAudit } from "../../core/observer.js";
-import { FakeEntry, resetFakeKeyring } from "../helpers/fake-keyring.js";
+import { grantApproval, resetApprovalKeyCache } from "../../core/approval.js";
+import { FakeEntry, resetFakeKeyring, setKeyringUnavailable } from "../helpers/fake-keyring.js";
 
 interface Check {
   name: string;
@@ -64,6 +65,7 @@ describe("qring doctor on a .q-ring.json that is not valid JSON", () => {
       "keyring backend",
       "keyring storage format",
       "audit log",
+      "approval key",
       "project manifest",
       "governance policy",
       "approval bindings",
@@ -99,6 +101,64 @@ describe("qring doctor on a .q-ring.json that is not valid JSON", () => {
   });
 });
 
+describe("qring doctor approval key check", () => {
+  let prevConfigDir: string | undefined;
+  let configDir: string;
+
+  beforeEach(() => {
+    resetApprovalKeyCache();
+    prevConfigDir = process.env.QRING_CONFIG_DIR;
+    configDir = mkdtempSync(join(tmpdir(), "qring-doctor-config-"));
+    process.env.QRING_CONFIG_DIR = configDir;
+  });
+
+  afterEach(() => {
+    resetApprovalKeyCache();
+    if (prevConfigDir === undefined) delete process.env.QRING_CONFIG_DIR;
+    else process.env.QRING_CONFIG_DIR = prevConfigDir;
+    rmSync(configDir, { recursive: true, force: true });
+  });
+
+  async function approvalKeyCheck(): Promise<Check> {
+    const report = JSON.parse(await runDoctor("--json")) as { data: { checks: Check[] } };
+    return report.data.checks.find((c) => c.name === "approval key")!;
+  }
+
+  it("is ok before any grant: the key is created on the first one", async () => {
+    expect(await approvalKeyCheck()).toEqual({
+      name: "approval key",
+      status: "ok",
+      detail: "no grants signed yet",
+    });
+  });
+
+  it("is ok with the key in the keyring after a grant", async () => {
+    grantApproval("API_KEY", "global", globalService(), 3600);
+    expect(await approvalKeyCheck()).toEqual({
+      name: "approval key",
+      status: "ok",
+      detail: "in OS keyring",
+    });
+  });
+
+  it("warns when the keyring is unavailable and the file holds the key", async () => {
+    setKeyringUnavailable(new Error("no Secret Service"));
+    grantApproval("API_KEY", "global", globalService(), 3600);
+    const check = await approvalKeyCheck();
+    expect(check.status).toBe("warn");
+    expect(check.detail).toBe(
+      "file fallback (.approval-key): OS keyring unavailable, grants forgeable by same-user processes",
+    );
+  });
+
+  it("fails when the key file exists but cannot be read", async () => {
+    mkdirSync(join(configDir, ".approval-key"));
+    const check = await approvalKeyCheck();
+    expect(check.status).toBe("fail");
+    expect(check.detail).toMatch(/^cannot read the approval key: /);
+  });
+});
+
 describe("sniffDefaultKeyring", () => {
   it("reports no-dir when the keyrings folder does not exist", () => {
     expect(sniffDefaultKeyring(join(dir, "nope"))).toEqual({ format: "no-dir" });
@@ -106,13 +166,19 @@ describe("sniffDefaultKeyring", () => {
 
   it("detects a plaintext passwordless keyring named by the default alias", () => {
     writeFileSync(join(dir, "default"), "Default_keyring\n");
-    writeFileSync(join(dir, "Default_keyring.keyring"), "[keyring]\ndisplay-name=Default keyring\n");
+    writeFileSync(
+      join(dir, "Default_keyring.keyring"),
+      "[keyring]\ndisplay-name=Default keyring\n",
+    );
     expect(sniffDefaultKeyring(dir)).toEqual({ format: "plaintext", name: "Default_keyring" });
   });
 
   it("detects the encrypted format from its magic", () => {
     writeFileSync(join(dir, "default"), "secure");
-    writeFileSync(join(dir, "secure.keyring"), Buffer.from("GnomeKeyring\n\r\0\n\x00\x01binary", "latin1"));
+    writeFileSync(
+      join(dir, "secure.keyring"),
+      Buffer.from("GnomeKeyring\n\r\0\n\x00\x01binary", "latin1"),
+    );
     expect(sniffDefaultKeyring(dir)).toEqual({ format: "encrypted", name: "secure" });
   });
 
@@ -217,7 +283,9 @@ describe.runIf(process.platform === "linux")("qring doctor keyring storage forma
     expect(check.detail).not.toContain("still at risk");
     expect(check.detail).toContain("already empty: LOST (global)");
     expect(new FakeEntry(globalService(), "AT_RISK").getPassword()).not.toContain("\\");
-    expect(queryAudit({}).some((e) => e.key === "AT_RISK" && e.detail === "storage form converted")).toBe(true);
+    expect(
+      queryAudit({}).some((e) => e.key === "AT_RISK" && e.detail === "storage form converted"),
+    ).toBe(true);
   });
 
   it("keeps the displayed order of the checks", async () => {

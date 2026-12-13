@@ -12,11 +12,12 @@
  * server can read and verify them.
  */
 
-import { existsSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync, mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { loadJsonRegistry } from "../utils/registry.js";
 import { configDir } from "../utils/config-dir.js";
+import { Entry } from "./backend.js";
 
 export interface ApprovalEntry {
   id: string;
@@ -44,17 +45,157 @@ interface ApprovalRegistry {
   approvals: ApprovalEntry[];
 }
 
+// The registry's HMAC key lives in the OS keyring (through the same `Entry`
+// shim the audit anchor uses), so a same-user process that can read and write
+// approvals.json still cannot mint a grant that verifies. A pre-0.20 install
+// kept it in a plain 0600 `.approval-key` file beside the registry: on first
+// use with a working keyring that file is imported (written, read back) and
+// then deleted, so existing grants keep verifying. With no keyring the file
+// path keeps working, with a one-time stderr warning.
+const APPROVAL_KEYRING_SERVICE = "qring-approvals";
+const APPROVAL_KEY_ACCOUNT = "hmac-key";
+const APPROVAL_KEY_FILE = ".approval-key";
+
+let keyCache: { dir: string; secret: string } | null = null;
+let warnedFileFallback = false;
+
+/** Forget the cached approval key and the one-time warning (for tests). */
+export function resetApprovalKeyCache(): void {
+  keyCache = null;
+  warnedFileFallback = false;
+}
+
+function approvalKeyFilePath(dir: string): string {
+  return join(dir, APPROVAL_KEY_FILE);
+}
+
+/** Trimmed content of the key file, or null when it is absent or empty. */
+function readKeyFile(path: string): string | null {
+  if (!existsSync(path)) return null;
+  const content = readFileSync(path, "utf8").trim();
+  return content || null;
+}
+
+function warnFileFallback(path: string): void {
+  if (warnedFileFallback) return;
+  warnedFileFallback = true;
+  console.error(
+    `q-ring: approval key: OS keyring unavailable, using ${path} ` +
+      "(grants can be forged by any process running as this user)",
+  );
+}
+
+/** Today's behaviour: read the key file, or create it 0600. */
+function fileSecret(path: string): string {
+  warnFileFallback(path);
+  const existing = readKeyFile(path);
+  if (existing) return existing;
+  const secret = randomBytes(32).toString("hex");
+  writeFileSync(path, secret, { mode: 0o600 });
+  return secret;
+}
+
+/**
+ * Store `secret` in the keyring and read it back. Returns the stored value
+ * (another process may have won a concurrent first write), or null when the
+ * write or the read-back fails.
+ */
+function storeInKeyring(entry: Entry, secret: string): string | null {
+  try {
+    entry.setPassword(secret);
+    return entry.getPassword()?.trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+function resolveHmacSecret(dir: string): string {
+  const path = approvalKeyFilePath(dir);
+  let entry: Entry;
+  let stored: string | null;
+  try {
+    entry = new Entry(APPROVAL_KEYRING_SERVICE, APPROVAL_KEY_ACCOUNT);
+    stored = entry.getPassword()?.trim() || null;
+  } catch {
+    return fileSecret(path);
+  }
+  if (stored) return stored;
+
+  // Keyring reachable but empty: migrate the legacy file, or start fresh.
+  const legacy = readKeyFile(path);
+  const candidate = legacy ?? randomBytes(32).toString("hex");
+  const saved = storeInKeyring(entry, candidate);
+  if (!saved) {
+    // Readable but not writable: keep (or create) the file so grants still
+    // verify, and say so once.
+    return fileSecret(path);
+  }
+  // Delete the file only once its exact key is in the keyring and read back.
+  // If another process stored a different key first, the keyring wins and the
+  // file stays put (doctor reports it as a leftover).
+  if (legacy && saved === legacy) rmSync(path, { force: true });
+  return saved;
+}
+
 function getHmacSecret(): string {
   const dir = configDir();
-  const secretPath = join(dir, ".approval-key");
+  if (keyCache && keyCache.dir === dir) return keyCache.secret;
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 });
-
-  if (existsSync(secretPath)) {
-    return readFileSync(secretPath, "utf8").trim();
-  }
-  const secret = randomBytes(32).toString("hex");
-  writeFileSync(secretPath, secret, { mode: 0o600 });
+  const secret = resolveHmacSecret(dir);
+  keyCache = { dir, secret };
   return secret;
+}
+
+export interface ApprovalKeyStatus {
+  location: "keyring" | "file" | "none";
+  detail: string;
+  /** False when the keyring threw on read (no Secret Service, locked store). */
+  keyringAvailable: boolean;
+  /** A key file still sits beside a keyring key (a failed or raced migration). */
+  leftoverFile: boolean;
+}
+
+/**
+ * Where the approval key lives right now, for `qring doctor`. Read-only: never
+ * creates or migrates a key. Throws only when the key file exists but cannot
+ * be read.
+ */
+export function approvalKeyStatus(): ApprovalKeyStatus {
+  const path = approvalKeyFilePath(configDir());
+  let inKeyring = false;
+  let keyringUp = true;
+  try {
+    inKeyring = !!new Entry(APPROVAL_KEYRING_SERVICE, APPROVAL_KEY_ACCOUNT).getPassword();
+  } catch {
+    keyringUp = false;
+  }
+  const fileHasKey = readKeyFile(path) !== null;
+  if (inKeyring) {
+    return {
+      location: "keyring",
+      keyringAvailable: true,
+      leftoverFile: fileHasKey,
+      detail: fileHasKey
+        ? `in OS keyring; file-leftover: a stale ${path} still exists, delete it`
+        : "in OS keyring",
+    };
+  }
+  if (fileHasKey) {
+    return {
+      location: "file",
+      keyringAvailable: keyringUp,
+      leftoverFile: false,
+      detail: keyringUp
+        ? `${path}, not yet migrated (the next approval check moves it into the OS keyring)`
+        : `${path}, OS keyring unavailable`,
+    };
+  }
+  return {
+    location: "none",
+    keyringAvailable: keyringUp,
+    leftoverFile: false,
+    detail: keyringUp ? "no key yet" : "no key yet, OS keyring unavailable",
+  };
 }
 
 function computeHmac(entry: Omit<ApprovalEntry, "hmac">): string {
@@ -105,9 +246,7 @@ function saveRegistry(registry: ApprovalRegistry): void {
 
 function cleanup(registry: ApprovalRegistry): void {
   const now = Date.now();
-  registry.approvals = registry.approvals.filter(
-    (a) => new Date(a.expiresAt).getTime() > now,
-  );
+  registry.approvals = registry.approvals.filter((a) => new Date(a.expiresAt).getTime() > now);
 }
 
 export interface GrantOptions {
