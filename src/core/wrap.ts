@@ -109,9 +109,14 @@ export interface WrapOptions {
   headers?: string[];
   /** q-ring key whose value is sent as `Authorization: Bearer …` (http). */
   authSecret?: string;
+  /**
+   * Send --auth-secret or an Authorization header over plain http to a
+   * non-loopback host. Off by default; when used, the choice is audited.
+   */
+  allowInsecureAuth?: boolean;
   /** Pass the full parent environment to the wrapped server (default: SDK safe env) */
   inheritEnv?: boolean;
-  /** Label used in audit events (default: the wrapped command line / url) */
+  /** Label used in audit events (default: the wrapped command line, or the url origin) */
   label?: string;
   /** Scrub known secret values from results (default: policy, else on) */
   redact?: boolean;
@@ -471,25 +476,125 @@ export function createAirlockServer(
 function parseHeaders(raw: string[] | undefined): Record<string, string> {
   const headers: Record<string, string> = {};
   for (const line of raw ?? []) {
+    // CR or LF anywhere would let one --header smuggle a second header line.
+    if (/[\r\n]/.test(line)) {
+      throw new Error("--header must not contain CR or LF characters");
+    }
     const idx = line.indexOf(":");
-    if (idx <= 0) throw new Error(`--header expects "Name: value", got "${line}"`);
-    headers[line.slice(0, idx).trim()] = line.slice(idx + 1).trim();
+    const name = idx < 0 ? "" : line.slice(0, idx).trim();
+    if (!name) throw new Error(`--header expects "Name: value", got "${line}"`);
+    headers[name] = line.slice(idx + 1).trim();
   }
   return headers;
 }
 
+/** `scheme://host[:port]` of a URL, for logs and audit; never userinfo, path or query. */
+export function wrapUrlOrigin(url: string): string {
+  try {
+    const u = new URL(url);
+    return `${u.protocol}//${u.host}`;
+  } catch {
+    return "(unparseable URL)";
+  }
+}
+
+/**
+ * Loopback hosts as `new URL(...).hostname` returns them: `localhost`,
+ * a dotted-quad in 127.0.0.0/8 (the URL parser normalises shorthand such as
+ * `127.1`), and `::1` (bracketed by the parser).
+ */
+export function isLoopbackHostname(hostname: string): boolean {
+  const h = hostname.toLowerCase();
+  if (h === "localhost" || h === "::1" || h === "[::1]") return true;
+  return /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(h);
+}
+
+export interface AuthTransportCheck {
+  /** True when a credential goes over plain http to a non-loopback host (allowed by the flag). */
+  insecure: boolean;
+  /** `scheme://host[:port]` of the URL, safe to log. */
+  origin: string;
+}
+
+/**
+ * Refuse to send a credential (an --auth-secret bearer or an explicit
+ * Authorization header) in clear text: the URL must be https or a loopback
+ * host, unless the operator passed --allow-insecure-auth. Pure; the caller
+ * audits an allowed insecure send.
+ */
+export function assertAuthTransportAllowed(
+  url: string,
+  headers: Record<string, string>,
+  authSecretPresent: boolean,
+  allowInsecureAuth: boolean,
+): AuthTransportCheck {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new Error("--url is not a valid URL");
+  }
+  const origin = `${parsed.protocol}//${parsed.host}`;
+  const authPresent =
+    authSecretPresent ||
+    Object.keys(headers).some((name) => name.toLowerCase() === "authorization");
+  if (!authPresent || parsed.protocol === "https:" || isLoopbackHostname(parsed.hostname)) {
+    return { insecure: false, origin };
+  }
+  if (!allowInsecureAuth) {
+    throw new Error(
+      `refusing to send a bearer token over plain http to ${parsed.hostname}; use https, a loopback address, or --allow-insecure-auth`,
+    );
+  }
+  return { insecure: true, origin };
+}
+
+/** Audit label for a wrap session: --label, else the URL origin, else the command line. */
+export function wrapSessionLabel(
+  opts: Pick<WrapOptions, "label" | "url" | "command" | "args">,
+): string {
+  if (opts.label !== undefined) return opts.label;
+  if (opts.url) return wrapUrlOrigin(opts.url);
+  return [opts.command, ...(opts.args ?? [])].join(" ");
+}
+
 /** Connect to the wrapped server: spawn it (stdio) or dial it (http). */
-export async function connectDownstream(opts: WrapOptions): Promise<Client> {
+export async function connectDownstream(
+  opts: WrapOptions,
+  correlationId?: string,
+): Promise<Client> {
   const client = new Client({ name: "q-ring-airlock", version: PACKAGE_VERSION });
 
   if (opts.url) {
     const headers = parseHeaders(opts.headers);
+    // Before the secret is read and before any network call.
+    const check = assertAuthTransportAllowed(
+      opts.url,
+      headers,
+      Boolean(opts.authSecret),
+      opts.allowInsecureAuth === true,
+    );
+    if (check.insecure) {
+      logAudit({
+        action: "wrap",
+        source: "cli",
+        detail: `insecure auth allowed: ${check.origin}`,
+        correlationId,
+      });
+      console.error(
+        `q-ring airlock: warning: sending credentials over plain http to ${check.origin} (--allow-insecure-auth)`,
+      );
+    }
     if (opts.authSecret) {
       // An audited, non-silent read: the airlock deliberately consumed this
       // credential to reach the wrapped server.
       const value = getSecret(opts.authSecret, { projectPath: opts.projectPath, source: "cli" });
       if (value === null) {
         throw new Error(`--auth-secret: "${opts.authSecret}" not found in the keyring`);
+      }
+      // One Authorization header only: drop any --header spelling of it.
+      for (const name of Object.keys(headers)) {
+        if (name.toLowerCase() === "authorization") delete headers[name];
       }
       headers.Authorization = `Bearer ${value}`;
     }
@@ -531,10 +636,11 @@ export async function runWrap(opts: WrapOptions): Promise<number> {
   // governs the session, never anything the wrapped server or host says.
   setPolicyRoot(projectPath);
 
-  const label = opts.label ?? opts.url ?? [opts.command, ...(opts.args ?? [])].join(" ");
+  // Never the raw URL: userinfo and query strings would land in the audit log.
+  const label = wrapSessionLabel(opts);
   const session: WrapSession = { label, correlationId: randomUUID() };
 
-  const downstream = await connectDownstream(opts);
+  const downstream = await connectDownstream(opts, session.correlationId);
   const downstreamInfo = downstream.getServerVersion();
   const caps = downstream.getServerCapabilities() ?? {};
   const surfaces = (["tools", "resources", "prompts"] as const).filter((c) => caps[c]);
