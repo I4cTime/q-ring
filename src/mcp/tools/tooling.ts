@@ -49,7 +49,7 @@ export function registerToolingTools(server: McpServer): void {
         .enum(["unrestricted", "restricted", "ci"])
         .optional()
         .describe(
-          "Exec profile. 'restricted' (the default) denies network-tool binaries (curl, wget, ssh, scp, nc, netcat, ncat), interpreters and shells (python, pypy, node, deno, bun, perl, ruby, php, lua, tclsh, awk, sh, bash, zsh, dash, ksh, fish, csh, pwsh, ...) and command runners (xargs, busybox), since those could otherwise egress the injected secrets; it matches the binary that would really run (PATH lookup, symlinks resolved, version suffixes like python3.12, and env/busybox/nice/nohup/timeout unwrapped; `env -S` is refused), strips proxy env vars, and caps runtime at 30s. It is still NOT a sandbox (some allowed binary could in principle make network calls); for genuinely untrusted commands use OS-level isolation (containers, network namespaces). 'ci' allows network and interpreters with a 300s cap and blocks a few destructive commands; 'unrestricted' inherits the full server environment. The project's `policy.exec.mcpMaxProfile` in .q-ring.json sets the least restrictive profile allowed here (order: restricted < ci < unrestricted): a looser `profile` is refused (Policy Denied), and when `profile` is omitted the ceiling is used (restricted without one). To run interpreters with secrets, use 'ci' or 'unrestricted' within that ceiling.",
+          "Exec profile. 'restricted' (the default) denies network-tool binaries (curl, wget, ssh, scp, nc, netcat, ncat), interpreters and shells (python, pypy, node, deno, bun, perl, ruby, php, lua, tclsh, awk, sh, bash, zsh, dash, ksh, fish, csh, pwsh, ...) and command runners (xargs, busybox), since those could otherwise egress the injected secrets; it matches the binary that would really run (PATH lookup, symlinks resolved, version suffixes like python3.12, and env/busybox/nice/nohup/timeout unwrapped; `env -S` is refused), strips proxy env vars, and caps runtime at 30s. It is still NOT a sandbox (some allowed binary could in principle make network calls); for genuinely untrusted commands use OS-level isolation (containers, network namespaces). 'ci' allows network and interpreters with a 300s cap and blocks a few destructive commands; 'unrestricted' inherits the full server environment. The project's `policy.exec.mcpMaxProfile` in .q-ring.json sets the least restrictive profile allowed here (order: restricted < ci < unrestricted): a looser `profile` is refused (Policy Denied), and when `profile` is omitted the default is restricted regardless of the ceiling. To run interpreters with secrets, use 'ci' or 'unrestricted' within that ceiling.",
         ),
       scope,
       projectPath,
@@ -67,8 +67,10 @@ export function registerToolingTools(server: McpServer): void {
       }
 
       // policy.exec.mcpMaxProfile is the least restrictive profile an agent
-      // may pick; it is also the default. The CLI (`qring exec --profile`,
-      // `qring run`) is the operator and is not bound by it.
+      // may pick. It only refuses looser requests: an omitted profile still
+      // runs restricted, so raising the ceiling never loosens the default.
+      // The CLI (`qring exec --profile`, `qring run`) is the operator and is
+      // not bound by it.
       const ceiling = loadPolicy(params.projectPath).exec?.mcpMaxProfile;
       if (ceiling && params.profile && profileExceeds(params.profile, ceiling)) {
         const reason = `exec profile "${params.profile}" is less restrictive than policy.exec.mcpMaxProfile "${ceiling}"`;
@@ -83,7 +85,7 @@ export function registerToolingTools(server: McpServer): void {
           true,
         );
       }
-      const profile = params.profile ?? ceiling ?? "restricted";
+      const profile = params.profile ?? "restricted";
 
       try {
         const result = await execCommand({

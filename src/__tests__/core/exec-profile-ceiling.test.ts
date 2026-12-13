@@ -74,6 +74,21 @@ describe("profile order", () => {
 
 describe("restricted profile denies by the resolved binary", () => {
   const restricted = getProfile("restricted");
+  // Resolution reads process.env.PATH. Point it at stubs only, so the host's
+  // binaries (a python3 that resolves to an oddly named file on a CI runner)
+  // cannot change which basename the deny list sees. Nothing here spawns.
+  let savedPath: string | undefined;
+  beforeEach(() => {
+    for (const name of ["python3", "perl", "awk"]) {
+      writeFileSync(join(bin, name), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    }
+    savedPath = process.env.PATH;
+    process.env.PATH = bin;
+  });
+  afterEach(() => {
+    if (savedPath === undefined) delete process.env.PATH;
+    else process.env.PATH = savedPath;
+  });
   const deny = (command: string, args: string[] = []) =>
     expect(() => enforceExecPolicy(restricted, command, args));
 
@@ -85,9 +100,9 @@ describe("restricted profile denies by the resolved binary", () => {
   });
 
   it("denies the command behind a wrapper", () => {
-    deny("/usr/bin/env", ["python3", "-c", "1"]).toThrow(/denies command "python3[.\d]*"/);
+    deny("/usr/bin/env", ["python3", "-c", "1"]).toThrow(/denies command "python3"/);
     deny("nice", ["-n", "5", "nohup", "perl"]).toThrow(/denies command "perl"/);
-    deny("timeout", ["5", "awk", "BEGIN{}"]).toThrow(/denies command "[gmn]?awk"/);
+    deny("timeout", ["5", "awk", "BEGIN{}"]).toThrow(/denies command "awk"/);
   });
 
   it("denies a symlink to a network tool, which the string match misses", () => {
@@ -153,18 +168,21 @@ describe("exec_with_secrets and policy.exec.mcpMaxProfile", () => {
     expect(events.at(-1)?.detail).toMatch(/^exec_with_secrets refused: exec profile "ci"/);
   });
 
-  it("uses the ceiling when profile is omitted", async () => {
+  it("runs restricted when profile is omitted, whatever the ceiling", async () => {
+    for (const ceiling of ["restricted", "ci", "unrestricted"]) {
+      writePolicy({ exec: { mcpMaxProfile: ceiling } });
+      const denied = await execWithSecrets()(node());
+      expect(denied.content[0].text).toMatch(/denies command/);
+    }
     writePolicy({ exec: { mcpMaxProfile: "restricted" } });
-    const denied = await execWithSecrets()(node());
-    expect(denied.content[0].text).toMatch(/denies command/);
     const ok = await execWithSecrets()({ command: "true" });
     expect(ok.content[0].text).toMatch(/^Exit code: 0/);
   });
 
-  it("accepts a profile at the ceiling and defaults to it", async () => {
+  it("accepts a profile at the ceiling but does not default to it", async () => {
     writePolicy({ exec: { mcpMaxProfile: "ci" } });
     expect((await execWithSecrets()(node("ci"))).content[0].text).toMatch(/^Exit code: 0/);
-    expect((await execWithSecrets()(node())).content[0].text).toMatch(/^Exit code: 0/);
+    expect((await execWithSecrets()(node())).content[0].text).toMatch(/denies command/);
     expect((await execWithSecrets()(node("restricted"))).content[0].text).toMatch(/denies command/);
     const looser = await execWithSecrets()(node("unrestricted"));
     expect(looser.isError).toBe(true);

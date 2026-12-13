@@ -406,7 +406,8 @@ function unwrapEnv(rest: string[]): EnvUnwrap {
     const eq = t.indexOf("=");
     if (eq > 0) {
       // An assignment; PATH= changes where the command is looked up.
-      if (t.slice(0, eq) === "PATH") pathVar ??= t.slice(eq + 1);
+      // env(1) applies assignments in order, so the last PATH= wins.
+      if (t.slice(0, eq) === "PATH") pathVar = t.slice(eq + 1);
       i++;
       continue;
     }

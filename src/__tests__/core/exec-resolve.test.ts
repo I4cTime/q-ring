@@ -69,6 +69,19 @@ describe("resolveCommandTarget", () => {
     expect(t.basename).toBe("curl");
   });
 
+  it("uses the last PATH= assignment, as env(1) does", () => {
+    const decoy = join(root, "decoy");
+    const evil = join(root, "evil");
+    mkdirSync(decoy);
+    mkdirSync(evil);
+    writeFileSync(join(decoy, "tool"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    writeFileSync(join(evil, "tool"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    const t = resolveCommandTarget("env", [`PATH=${decoy}`, `PATH=${evil}`, "tool"], {
+      PATH: "/nonexistent",
+    });
+    expect(t.realPath).toBe(realpathSync(join(evil, "tool")));
+  });
+
   it("flags env -S / --split-string in every spelling", () => {
     for (const args of [
       ["-S", "python3 -c 1"],
@@ -119,7 +132,8 @@ describe("resolveCommandTarget", () => {
     expect(resolveCommandTarget("missing-tool", [], env).basename).toBe("missing-tool");
   });
 
-  it("skips a PATH match that is not executable", () => {
+  // Windows has no execute mode bit: any regular file on PATH counts there.
+  it.skipIf(process.platform === "win32")("skips a PATH match that is not executable", () => {
     const t = resolveCommandTarget("not-exec", [], env);
     expect(t.basename).toBe("not-exec");
     expect(t.realPath).toBeUndefined();

@@ -9,10 +9,11 @@ All notable changes to this project will be documented in this file.
   may pick.** Set it in `.q-ring.json` to `"restricted"`, `"ci"` or
   `"unrestricted"`; profiles order `restricted` < `ci` < `unrestricted`. MCP
   `exec_with_secrets` refuses a `profile` above the ceiling with a plain text
-  `Policy Denied:` message and writes a `policy_deny` audit event. When the key
-  is omitted nothing changes: the MCP caller may still choose any profile. The
-  CLI is not bound: `qring exec --profile` and `qring run` are operator
-  surfaces and ignore the ceiling. An older q-ring fails closed on the unknown
+  `Policy Denied:` message and writes a `policy_deny` audit event. The ceiling
+  only caps: a call that omits `profile` still runs `restricted`, whatever the
+  ceiling. When the key is omitted nothing changes: the MCP caller may still
+  choose any profile. The CLI is not bound: `qring exec --profile` and
+  `qring run` are operator surfaces and ignore the ceiling. An older q-ring fails closed on the unknown
   key (it refuses to load the policy), so add `mcpMaxProfile` only once every
   machine that reads the file runs 0.20. Refs #144.
 - **`qring mcp wrap --allow-insecure-auth`.** Opts in to sending a bearer token

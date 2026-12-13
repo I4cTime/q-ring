@@ -11,7 +11,8 @@ approval gates.
 ## Shared behavior
 
 - **Exec profile ceiling:** `policy.exec.mcpMaxProfile` binds only MCP
-  `exec_with_secrets` (`profileExceeds` in `src/core/exec.ts`).
+  `exec_with_secrets` (`profileExceeds` in `src/core/exec.ts`). It only
+  refuses looser requests; an omitted `profile` still runs `restricted`.
   `qring exec --profile` and `qring run` are operator surfaces and ignore it.
   Both surfaces share `enforceExecPolicy`, which now resolves the real binary
   before matching the deny list.
