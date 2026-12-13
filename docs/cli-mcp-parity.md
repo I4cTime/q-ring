@@ -52,6 +52,15 @@ approval gates.
   validation) routes through `src/utils/http-request.ts`, which re-validates the
   resolved IP at connect time via `guardedLookup`; user-configurable URLs are
   additionally pre-checked through `src/core/ssrf.ts`.
+- **Agent view:** MCP `status_dashboard`, `agent_scan`, `health_check`,
+  `detect_anomalies` and `verify_audit_chain` apply the caller's key policy
+  and the agent view: canary records and hidden keys are never named
+  (`verifyAuditChainForAgent` in `src/core/observer.ts`, `mcpKeyVisibility`
+  in `src/core/key-visibility.ts`). The CLI operator commands (`qring dashboard`,
+  `qring agent --once`, `qring audit:verify`) stay unfiltered.
+- **Approval gate:** MCP `diff_environments` and `promote_secret` use the same
+  `requiresApproval` + `hasApproval` rule as `get_secret` (`approvalGateBlocks`
+  in `src/core/keyring.ts`); the CLI `qring diff` and `qring promote` do not.
 
 ## Command ↔ tool map
 
