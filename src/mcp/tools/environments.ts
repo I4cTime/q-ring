@@ -13,6 +13,7 @@ export function registerEnvironmentTools(server: McpServer): void {
       "[secrets] Copy one secret's value from a source environment to a target environment (superposition states), e.g. staging → prod, without the value ever leaving the keyring.",
       "Use when an environment must match another for a single key; use `diff_environments` first to see what differs. Refuses to overwrite a differing target unless `force` is true; a target that already matches is a no-op.",
       "Mutates the keyring (one 'write' audit event, hooks fire) only when the target changes. Returns { key, scope, from, to, previous: 'absent'|'same'|'different', changed }. Never returns the value.",
+      "A key that requires approval is refused with ERR_PROMOTE and the same 'Access Denied' message as `get_secret` until the user runs `qring approve KEY`.",
     ].join(" "),
     {
       key: z.string().describe("Secret key name. Example: 'DATABASE_URL'."),
@@ -21,7 +22,9 @@ export function registerEnvironmentTools(server: McpServer): void {
       force: z
         .boolean()
         .default(false)
-        .describe("Overwrite a differing target value. Default false → the call fails with ERR_PROMOTE_CONFLICT instead."),
+        .describe(
+          "Overwrite a differing target value. Default false → the call fails with ERR_PROMOTE_CONFLICT instead.",
+        ),
       scope: scope.default("global"),
       projectPath,
       teamId,
@@ -53,6 +56,7 @@ export function registerEnvironmentTools(server: McpServer): void {
       "[secrets] Compare two environments across the visible secrets and report, per key, whether the values are the same, different, or present on only one side — statuses only, never values.",
       "Use before a deploy or promotion to see environment drift; follow up with `promote_secret` per key. A single-value (collapsed) secret applies to every environment and is reported as 'collapsed'.",
       "Read-only apart from a 'list' audit event. Returns { a, b, entries: [{ key, scope, status }], summary, drift }.",
+      "A key that requires approval is not compared and is reported as 'approval-required' until the user runs `qring approve KEY`.",
     ].join(" "),
     {
       envA: z.string().describe("First environment. Example: 'staging'."),
