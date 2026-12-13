@@ -4,7 +4,47 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **`policy.exec.mcpMaxProfile`: a ceiling on the exec profile an MCP caller
+  may pick.** Set it in `.q-ring.json` to `"restricted"`, `"ci"` or
+  `"unrestricted"`; profiles order `restricted` < `ci` < `unrestricted`. MCP
+  `exec_with_secrets` refuses a `profile` above the ceiling with a plain text
+  `Policy Denied:` message and writes a `policy_deny` audit event. When the key
+  is omitted nothing changes: the MCP caller may still choose any profile. The
+  CLI is not bound: `qring exec --profile` and `qring run` are operator
+  surfaces and ignore the ceiling. An older q-ring fails closed on the unknown
+  key (it refuses to load the policy), so add `mcpMaxProfile` only once every
+  machine that reads the file runs 0.20. Refs #144.
+- **`qring mcp wrap --allow-insecure-auth`.** Opts in to sending a bearer token
+  or `Authorization` header over plain `http://` to a non-loopback host, which
+  `wrap` now refuses by default (see Security). The opt-in is recorded in the
+  audit log. Refs #154.
+
 ### Security
+- **The `restricted` exec profile matches the real binary, not the typed
+  name.** The deny list used to be tested against the command line text, so
+  `env python3`, `/usr/bin/../bin/python3`, a symlink named `ls` pointing at
+  `python3`, `python3.12` or a busybox applet slipped past `python`. Matching
+  now goes through `resolveCommandTarget` (`src/core/exec.ts`), which unwraps
+  `env`, `busybox`, `nice`, `nohup` and `timeout` (up to four deep), resolves
+  the name through `PATH` and symlinks, counts version suffixes as the same
+  command, and treats multi-call binaries (`busybox`, `toybox`, mise shims) by
+  their `argv[0]`. The deny list gained `python2`, `pypy`, `pypy3`, `nodejs`,
+  `deno`, `bun`, `luajit`, `tclsh`, `gawk`, `mawk`, `nawk`, `csh`, `tcsh`,
+  `pwsh`, `powershell`, `xargs` and `busybox`. This is still not a sandbox:
+  wrappers it does not know (`stdbuf`, `setsid`, `ionice`, `chrt`, `sudo`,
+  `find -exec`) and shells it does not list (`ash`, `mksh`, `yash`) are caught
+  only by the older command-line pattern check. The threat model no longer
+  says custom exec profiles live in `.q-ring.json`; that feature never
+  existed, and only the three built-in profiles are available. Refs #152.
+- **`qring mcp wrap` refuses a bearer token over plain http.** A
+  `--auth-secret` or an `Authorization` header sent to an `http://` URL on a
+  non-loopback host now fails at startup unless `--allow-insecure-auth` is
+  given; loopback (`localhost`, `127.0.0.0/8`, `::1`) stays allowed. Header
+  values containing CR or LF are rejected, which closes header injection
+  through `--header` or a secret value. The audit log now labels the session
+  with the URL origin only, so userinfo and query strings (often tokens) no
+  longer land in the audit log. Refs #154.
 - **Patched transitive advisories in the shipped package.** The lockfile now
   resolves `cross-spawn` to 7.1.2 (one critical and two high advisories:
   command and argument injection on Windows when spawning batch files,
