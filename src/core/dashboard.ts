@@ -16,6 +16,7 @@ import {
   queryAudit,
   detectAnomalies,
   verifyAuditChain,
+  verifyAuditChainForAgent,
   type AuditEvent,
   type AccessAnomaly,
   type AuditAction,
@@ -616,7 +617,7 @@ export function collectSnapshot(agentView = false): DashboardSnapshot {
     ? auditWindow.slice(0, 80).map(projectForAgent)
     : auditWindow.slice(0, 80);
   const anomalies: DashboardAnomaly[] = view
-    ? anomaliesForAgent(detectAnomalies(), view.isEventVisible).map((a) => ({
+    ? anomaliesForAgent(detectAnomalies(undefined, view), view.isEventVisible).map((a) => ({
         ...a,
         events: a.events.map(projectForAgent),
       }))
@@ -688,7 +689,18 @@ export function collectSnapshot(agentView = false): DashboardSnapshot {
     // projection already drops canary actions, and this list is the other
     // way a tripwire could be read off the page.
     canaries: agentView ? [] : buildCanaries(entries, auditWindow),
+    // Agent view: counts and the break position skip canary records
+    // (verifyAuditChainForAgent), like MCP verify_audit_chain.
     auditChain: (() => {
+      if (agentView) {
+        const chain = verifyAuditChainForAgent();
+        return {
+          intact: chain.valid,
+          totalEvents: chain.totalEvents,
+          validEvents: chain.validEvents,
+          ...(chain.brokenAt != null ? { brokenAt: chain.brokenAt } : {}),
+        };
+      }
       const chain = verifyAuditChain();
       return {
         intact: chain.intact,

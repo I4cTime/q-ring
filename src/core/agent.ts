@@ -195,8 +195,9 @@ export function runHealthScan(config: Partial<AgentConfig> = {}): AgentReport {
   }
 
   // Check for anomalies
-  const anomalies = mcpView
-    ? anomaliesForMcp(detectAnomalies(), mcpKeyVisibility(globalListed, projectListed, allEntries))
+  const isKeyVisible = mcpView ? mcpKeyVisibility(globalListed, projectListed, allEntries) : null;
+  const anomalies = isKeyVisible
+    ? anomaliesForMcp(detectAnomalies(undefined, { isKeyVisible }), isKeyVisible)
     : detectAnomalies();
   report.anomalies = anomalies.length;
   for (const a of anomalies) {

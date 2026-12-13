@@ -120,14 +120,19 @@ describe("agent_scan over MCP applies the caller's key policy", () => {
     for (const key of HIDDEN) expect(raw).not.toContain(key);
   });
 
-  it("drops an anomaly that counted reads of a hidden key", async () => {
+  it("counts only visible reads in an anomaly (hidden reads are dropped first)", async () => {
     atNight();
     getSecret("DENIED_KEY", { scope: "global", source: "cli" });
     getSecret("OPEN_KEY", { scope: "global", source: "cli" });
 
+    // detectAnomalies drops the hidden read before the finding is built, so
+    // the caller sees one night read, not two, and no hidden key name.
     const report = await mcpReport();
-    expect(report.anomalies).toBe(0);
-    expect(report.warnings.filter((w) => w.startsWith("ANOMALY"))).toEqual([]);
+    expect(report.anomalies).toBe(1);
+    expect(report.warnings).toContain(
+      "ANOMALY [unusual-hour]: 1 access(es) during unusual hours (1am-5am)",
+    );
+    expect(JSON.stringify(report)).not.toContain("DENIED_KEY");
   });
 
   it("keeps an anomaly built only from visible reads", async () => {
