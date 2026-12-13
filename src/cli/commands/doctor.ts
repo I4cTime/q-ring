@@ -12,7 +12,7 @@ import { join, delimiter } from "node:path";
 import { homedir } from "node:os";
 import { verifyAuditChain } from "../../core/observer.js";
 import { getPolicySummary, PolicyConfigError } from "../../core/policy.js";
-import { countLegacyApprovals } from "../../core/approval.js";
+import { countLegacyApprovals, approvalKeyStatus } from "../../core/approval.js";
 import { findStorageRisks, convertStorageRisks } from "../../core/keyring.js";
 import { activeBackend } from "../../core/backend.js";
 import { c, SYMBOLS } from "../../utils/colors.js";
@@ -161,6 +161,37 @@ function checkPolicy(projectPath: string): CheckResult {
       ? `active: ${active.join(", ")}`
       : 'none configured (add a "policy" section to .q-ring.json to enable)',
   };
+}
+
+function checkApprovalKey(): CheckResult {
+  const name = "approval key";
+  let status;
+  try {
+    status = approvalKeyStatus();
+  } catch (err) {
+    return {
+      name,
+      status: "fail",
+      detail: `cannot read the approval key: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+  if (status.location === "keyring") {
+    // A .approval-key beside a keyring key is a second signing key on disk,
+    // written by a keyring-less shell (or a raced migration). Grants signed
+    // with it still verify, so it stays; warn because it is forgeable.
+    return { name, status: status.leftoverFile ? "warn" : "ok", detail: status.detail };
+  }
+  if (status.location === "file") {
+    return {
+      name,
+      status: "warn",
+      detail: status.keyringAvailable
+        ? "file (.approval-key) not yet moved into the OS keyring; the next approval check moves it"
+        : "file fallback (.approval-key): OS keyring unavailable, grants forgeable by same-user processes",
+    };
+  }
+  // The key is created on the first grant; nothing to check yet.
+  return { name, status: "ok", detail: "no grants signed yet" };
 }
 
 function checkLegacyApprovals(): CheckResult {
@@ -341,6 +372,7 @@ export function registerDoctorCommand(program: Command): void {
         await checkKeyringBackend(),
         storage,
         checkAuditLog(),
+        checkApprovalKey(),
         checkManifest(projectPath),
         checkPolicy(projectPath),
         checkLegacyApprovals(),

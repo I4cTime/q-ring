@@ -8,6 +8,7 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { z } from "zod";
 import { checkJitHttpProvisionUrl } from "./ssrf.js";
+import { withoutQringCredentials } from "./child-env.js";
 
 const AwsStsConfigSchema = z.object({
   roleArn: z.string(),
@@ -80,7 +81,7 @@ const awsStsProvider: JitProvider = {
         "--role-session-name", sessionName,
         "--duration-seconds", String(duration),
         "--output", "json",
-      ], { encoding: "utf8" });
+      ], { encoding: "utf8", env: withoutQringCredentials(process.env) });
       const parsed = JSON.parse(output);
       const creds = parsed.Credentials;
       
@@ -158,7 +159,7 @@ req.end();
       const result = spawnSync("node", ["-e", script], {
         encoding: "utf8",
         timeout: 35000,
-        env: { ...process.env, __QRING_HTTP_CFG: scriptConfig },
+        env: { ...withoutQringCredentials(process.env), __QRING_HTTP_CFG: scriptConfig },
       });
 
       if (result.status !== 0) {

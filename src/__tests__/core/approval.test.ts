@@ -1,14 +1,28 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { readFileSync, writeFileSync, rmSync, mkdirSync } from "node:fs";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { readFileSync, writeFileSync, rmSync, mkdirSync, existsSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+
+vi.mock("@napi-rs/keyring", async () => {
+  const fake = await import("../helpers/fake-keyring.js");
+  return { Entry: fake.FakeEntry, findCredentials: fake.findCredentials };
+});
+
 import {
   grantApproval,
   hasApproval,
   listApprovals,
   countLegacyApprovals,
+  approvalKeyStatus,
+  resetApprovalKeyCache,
 } from "../../core/approval.js";
 import { serviceForScope } from "../../core/scope.js";
+import {
+  FakeEntry,
+  fakeKeyringDump,
+  resetFakeKeyring,
+  setKeyringUnavailable,
+} from "../helpers/fake-keyring.js";
 
 const GLOBAL = serviceForScope("global");
 
@@ -18,6 +32,8 @@ describe("approval HMAC + project binding", () => {
   let dir: string;
 
   beforeEach(() => {
+    resetFakeKeyring();
+    resetApprovalKeyCache();
     prevHome = process.env.HOME;
     // The approval registry resolves through QRING_CONFIG_DIR first; this
     // test wants it under the swapped HOME, so clear the override for the
@@ -109,5 +125,197 @@ describe("approval HMAC + project binding", () => {
     expect(
       hasApproval("API_KEY", "project", serviceForScope("project", { projectPath: "/p" })),
     ).toBe(false);
+  });
+});
+
+describe("approval HMAC key storage (#151)", () => {
+  const KEY_ID = "qring-approvals\0hmac-key";
+  let dir: string;
+  let prevConfigDir: string | undefined;
+
+  const keyFile = () => join(dir, ".approval-key");
+  const keyringKey = () => fakeKeyringDump().get(KEY_ID);
+
+  beforeEach(() => {
+    resetFakeKeyring();
+    resetApprovalKeyCache();
+    prevConfigDir = process.env.QRING_CONFIG_DIR;
+    dir = join(tmpdir(), `qring-approval-key-${Date.now()}-${Math.random().toString(16).slice(2)}`);
+    mkdirSync(dir, { recursive: true });
+    process.env.QRING_CONFIG_DIR = dir;
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    resetFakeKeyring();
+    resetApprovalKeyCache();
+    if (prevConfigDir === undefined) delete process.env.QRING_CONFIG_DIR;
+    else process.env.QRING_CONFIG_DIR = prevConfigDir;
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("a fresh grant stores the key in the keyring and writes no key file", () => {
+    grantApproval("API_KEY", "global", GLOBAL, 3600);
+    expect(keyringKey()).toMatch(/^[0-9a-f]{64}$/);
+    expect(existsSync(keyFile())).toBe(false);
+    expect(hasApproval("API_KEY", "global", GLOBAL)).toBe(true);
+    // A new process (cache cleared) reads the same key back from the keyring.
+    resetApprovalKeyCache();
+    expect(hasApproval("API_KEY", "global", GLOBAL)).toBe(true);
+  });
+
+  it("migrates an existing .approval-key into the keyring, then deletes the file", () => {
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    // Pre-0.20 state: the grant is signed with the file key.
+    setKeyringUnavailable(new Error("no Secret Service"));
+    grantApproval("API_KEY", "global", GLOBAL, 3600);
+    const fileKey = readFileSync(keyFile(), "utf8").trim();
+    expect(fileKey).toMatch(/^[0-9a-f]{64}$/);
+
+    // The keyring comes up (an upgrade, or a new session with gnome-keyring).
+    setKeyringUnavailable(null);
+    resetApprovalKeyCache();
+    expect(hasApproval("API_KEY", "global", GLOBAL)).toBe(true);
+    expect(keyringKey()).toBe(fileKey);
+    expect(existsSync(keyFile())).toBe(false);
+    expect(listApprovals()[0].tampered).toBe(false);
+    // The key value is never printed.
+    for (const call of errSpy.mock.calls) {
+      expect(call.map(String).join(" ")).not.toContain(fileKey);
+    }
+  });
+
+  it("keeps the file when the keyring reads but refuses writes", () => {
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    writeFileSync(keyFile(), "a".repeat(64), { mode: 0o600 });
+    vi.spyOn(FakeEntry.prototype, "setPassword").mockImplementation(() => {
+      throw new Error("read-only keyring");
+    });
+    grantApproval("API_KEY", "global", GLOBAL, 3600);
+    expect(existsSync(keyFile())).toBe(true);
+    expect(keyringKey()).toBeUndefined();
+    expect(hasApproval("API_KEY", "global", GLOBAL)).toBe(true);
+    expect(errSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("falls back to the file with one stderr line when the keyring is unavailable", () => {
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    setKeyringUnavailable(new Error("no Secret Service"));
+    grantApproval("API_KEY", "global", GLOBAL, 3600);
+    grantApproval("OTHER", "global", GLOBAL, 3600);
+    expect(hasApproval("API_KEY", "global", GLOBAL)).toBe(true);
+    expect(hasApproval("OTHER", "global", GLOBAL)).toBe(true);
+
+    expect(existsSync(keyFile())).toBe(true);
+    if (process.platform !== "win32") {
+      expect(statSync(keyFile()).mode & 0o777).toBe(0o600);
+    }
+    expect(errSpy).toHaveBeenCalledTimes(1);
+    expect(errSpy.mock.calls[0][0]).toBe(
+      `q-ring: approval key: OS keyring unavailable, using ${keyFile()} ` +
+        "(grants can be forged by any process running as this user)",
+    );
+  });
+
+  it("a grant signed in a keyring-less shell verifies once the keyring is back", () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    // Desktop process: the key K1 lives in the keyring.
+    grantApproval("DESKTOP", "global", GLOBAL, 3600);
+    const keyringK1 = keyringKey();
+    expect(keyringK1).toMatch(/^[0-9a-f]{64}$/);
+
+    // SSH / tmux shell with no session bus: signs with a new file key K2.
+    resetApprovalKeyCache();
+    setKeyringUnavailable(new Error("no Secret Service"));
+    grantApproval("API_KEY", "global", GLOBAL, 3600);
+    const fileK2 = readFileSync(keyFile(), "utf8").trim();
+    expect(fileK2).not.toBe(keyringK1);
+
+    // The MCP server on the desktop (keyring up, fresh process) honours it.
+    setKeyringUnavailable(null);
+    resetApprovalKeyCache();
+    expect(hasApproval("API_KEY", "global", GLOBAL)).toBe(true);
+    expect(hasApproval("DESKTOP", "global", GLOBAL)).toBe(true);
+    expect(listApprovals().every((a) => !a.tampered)).toBe(true);
+    // The keyring key is not replaced and the file stays, since it signs live grants.
+    expect(keyringKey()).toBe(keyringK1);
+    expect(existsSync(keyFile())).toBe(true);
+    expect(approvalKeyStatus().leftoverFile).toBe(true);
+  });
+
+  it("a long-running server sees a file key created after it resolved its own key", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    // The server resolves K1 from the keyring and caches it.
+    grantApproval("DESKTOP", "global", GLOBAL, 3600);
+    expect(hasApproval("DESKTOP", "global", GLOBAL)).toBe(true);
+
+    // A separate process (a fresh module instance, so a cold key cache) with
+    // no keyring grants with a new file key.
+    vi.resetModules();
+    const shell = await import("../../core/approval.js");
+    setKeyringUnavailable(new Error("no Secret Service"));
+    shell.grantApproval("API_KEY", "global", GLOBAL, 3600);
+    setKeyringUnavailable(null);
+    expect(existsSync(keyFile())).toBe(true);
+    expect(readFileSync(keyFile(), "utf8").trim()).not.toBe(keyringKey());
+
+    // The server, cache untouched, verifies it because the file is re-read.
+    expect(hasApproval("API_KEY", "global", GLOBAL)).toBe(true);
+  });
+
+  it("a keyring-signed grant does not verify in a keyring-less shell after a clean migration (no file holds the key)", () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    // Pre-0.20 file key, migrated cleanly into the keyring: the file is gone.
+    writeFileSync(keyFile(), "c".repeat(64), { mode: 0o600 });
+    grantApproval("API_KEY", "global", GLOBAL, 3600);
+    expect(keyringKey()).toBe("c".repeat(64));
+    expect(existsSync(keyFile())).toBe(false);
+
+    // A keyring-less shell cannot read K1 and mints its own file key, so the
+    // desktop grant does not verify there (defence in depth needs the keyring
+    // in every context that checks approvals).
+    resetApprovalKeyCache();
+    setKeyringUnavailable(new Error("no Secret Service"));
+    expect(hasApproval("API_KEY", "global", GLOBAL)).toBe(false);
+
+    // When the file does hold K1 (a migration that left it), the grant verifies.
+    writeFileSync(keyFile(), "c".repeat(64), { mode: 0o600 });
+    resetApprovalKeyCache();
+    expect(hasApproval("API_KEY", "global", GLOBAL)).toBe(true);
+  });
+
+  it("approvalKeyStatus reports keyring / file / none without creating a key", () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+
+    expect(approvalKeyStatus()).toMatchObject({ location: "none", keyringAvailable: true });
+    expect(keyringKey()).toBeUndefined();
+    expect(existsSync(keyFile())).toBe(false);
+
+    setKeyringUnavailable(new Error("no Secret Service"));
+    expect(approvalKeyStatus()).toMatchObject({ location: "none", keyringAvailable: false });
+    grantApproval("API_KEY", "global", GLOBAL, 3600);
+    expect(approvalKeyStatus()).toMatchObject({ location: "file", keyringAvailable: false });
+
+    // Keyring back, file not yet migrated: the probe does not migrate it.
+    setKeyringUnavailable(null);
+    expect(approvalKeyStatus()).toMatchObject({ location: "file", keyringAvailable: true });
+    expect(existsSync(keyFile())).toBe(true);
+    expect(keyringKey()).toBeUndefined();
+
+    resetApprovalKeyCache();
+    expect(hasApproval("API_KEY", "global", GLOBAL)).toBe(true);
+    expect(approvalKeyStatus()).toEqual({
+      location: "keyring",
+      keyringAvailable: true,
+      leftoverFile: false,
+      detail: "in OS keyring",
+    });
+
+    // A stale file next to a keyring key is reported, not silently ignored.
+    writeFileSync(keyFile(), "b".repeat(64), { mode: 0o600 });
+    const status = approvalKeyStatus();
+    expect(status.location).toBe("keyring");
+    expect(status.leftoverFile).toBe(true);
+    expect(status.detail).toContain("file-leftover");
   });
 });
