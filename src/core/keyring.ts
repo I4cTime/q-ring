@@ -219,6 +219,24 @@ function assertMcpTagPolicy(key: string, envelope: QuantumEnvelope, opts: Keyrin
 }
 
 /**
+ * The MCP approval gate as a predicate: true when an MCP caller may not see
+ * or compare this key's value because it is `requiresApproval` with no live
+ * grant bound to its concrete scope service. Used by surfaces that compare
+ * values without returning them (promote, diff), which would otherwise be an
+ * equality oracle on a gated key. `getSecret` and `exportSecrets` below keep
+ * their own open-coded checks of the same rule.
+ */
+export function approvalGateBlocks(
+  key: string,
+  scope: Scope,
+  meta: Pick<QuantumEnvelope["meta"], "requiresApproval"> | undefined,
+  opts: KeyringOptions = {},
+): boolean {
+  if ((opts.source ?? "cli") !== "mcp" || !meta?.requiresApproval) return false;
+  return !hasApproval(key, scope, serviceForScope(scope, opts));
+}
+
+/**
  * Retrieve a secret by key, with scope resolution and superposition collapse.
  * Records the access in the audit log (observer effect).
  */
