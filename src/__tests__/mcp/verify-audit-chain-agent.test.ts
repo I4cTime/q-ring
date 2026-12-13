@@ -104,6 +104,11 @@ describe("MCP verify_audit_chain returns the agent view", () => {
 });
 
 describe("MCP anomaly surfaces honor the key policy", () => {
+  beforeEach(() => {
+    // Stored and untagged, so it resolves as visible under deniedTags.
+    setSecret("OPEN_KEY", "open-value", { scope: "global", source: "cli" });
+  });
+
   it("detect_anomalies drops a burst on a denied key", async () => {
     for (let i = 0; i < 51; i++) read("HIDDEN_KEY");
     const out = await run("detect_anomalies", { key: "HIDDEN_KEY" });
@@ -152,5 +157,16 @@ describe("MCP anomaly surfaces honor the key policy", () => {
     const out = await run("health_check", { scope: "global" });
     expect(out).toContain("Anomalies: 0");
     expect(out).not.toContain("TAGGED_KEY");
+  });
+
+  it("health_check with scope project hides a night read of a global key tagged prod", async () => {
+    setSecret("PROD_GLOBAL", "v", { scope: "global", tags: ["prod"], source: "cli" });
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(2026, 0, 15, 3, 0, 0));
+    read("PROD_GLOBAL");
+    const out = await run("health_check", { scope: "project", projectPath: policyDir });
+    expect(out).toContain("Anomalies: 0");
+    expect(out).not.toContain("PROD_GLOBAL");
+    expect(out).not.toContain("unusual-hour");
   });
 });

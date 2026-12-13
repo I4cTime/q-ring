@@ -12,7 +12,7 @@ vi.mock("@napi-rs/keyring", async () => {
 import { resetFakeKeyring } from "../helpers/fake-keyring.js";
 import { setSecret, getEnvelope, getSecret } from "../../core/keyring.js";
 import { runHealthScan, type AgentReport } from "../../core/agent.js";
-import { queryAudit } from "../../core/observer.js";
+import { queryAudit, logAudit } from "../../core/observer.js";
 import { setPolicyRoot, clearPolicyCache } from "../../core/policy.js";
 import { registerToolingTools } from "../../mcp/tools/tooling.js";
 
@@ -133,6 +133,18 @@ describe("agent_scan over MCP applies the caller's key policy", () => {
       "ANOMALY [unusual-hour]: 1 access(es) during unusual hours (1am-5am)",
     );
     expect(JSON.stringify(report)).not.toContain("DENIED_KEY");
+  });
+
+  it("drops a night read of a key that is no longer stored when tags are denied", async () => {
+    atNight();
+    // Never stored: the envelope cannot be found, so deniedTags cannot be
+    // checked and the key must be hidden rather than counted.
+    logAudit({ action: "read", key: "GHOST_PROD", scope: "q-ring:global", source: "cli" });
+
+    const report = await mcpReport();
+    expect(report.anomalies).toBe(0);
+    expect(report.warnings.some((w) => w.startsWith("ANOMALY"))).toBe(false);
+    expect(JSON.stringify(report)).not.toContain("GHOST_PROD");
   });
 
   it("keeps an anomaly built only from visible reads", async () => {

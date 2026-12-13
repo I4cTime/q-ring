@@ -14,6 +14,7 @@ import { listSecrets, setSecret, checkKeyWritePolicy } from "./keyring.js";
 import { checkDecay } from "./envelope.js";
 import { detectAnomalies, logAudit, type AccessAnomaly } from "./observer.js";
 import { checkKeyReadPolicy } from "./policy.js";
+import { mcpKeyVisibility as coreKeyVisibility } from "./key-visibility.js";
 import { generateSecret } from "./noise.js";
 import { fireHooks } from "./hooks.js";
 import { c, SYMBOLS } from "../utils/colors.js";
@@ -71,9 +72,12 @@ function mcpKeyVisibility(
   const listed = [...globalListed, ...projectListed.flatMap((p) => p.entries)];
   const hidden = new Set(listed.filter((e) => !visible.has(e.key)).map((e) => e.key));
   const policyPaths = projectListed.length ? projectListed.map((p) => p.pp) : [process.cwd()];
+  // A name outside the scanned listings (a deleted key in the audit log, or a
+  // key in a scope the scan did not list) is judged by the shared MCP rule,
+  // which resolves the envelope across scopes so deniedTags still apply.
+  const judges = policyPaths.map((pp) => coreKeyVisibility({ source: "mcp", projectPath: pp }));
   return (key) =>
-    visible.has(key) ||
-    (!hidden.has(key) && policyPaths.every((pp) => checkKeyReadPolicy(key, undefined, pp).allowed));
+    visible.has(key) || (!hidden.has(key) && judges.every((j) => j.isKeyVisible(key)));
 }
 
 /**

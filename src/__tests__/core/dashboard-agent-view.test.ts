@@ -14,7 +14,7 @@ vi.mock("../../core/notify.js", () => ({
   notifyApprovalRequested: vi.fn(),
 }));
 
-import { setSecret, getSecret, entangleSecrets } from "../../core/keyring.js";
+import { setSecret, getSecret, deleteSecret, entangleSecrets } from "../../core/keyring.js";
 import { plantCanary } from "../../core/canary.js";
 import { resetCanaryAlertThrottle } from "../../core/canary-alert.js";
 import { startDashboardServer, collectSnapshot } from "../../core/dashboard.js";
@@ -262,5 +262,47 @@ describe("an agent-view dashboard applies the caller's key policy", () => {
     expect(snap.entanglements).toEqual([]);
     expect(snap.audit.every((e) => e.key === undefined)).toBe(true);
     expect(snap.policy.policyError).toBeDefined();
+  });
+});
+
+describe("an agent-view dashboard scrubs the name of a deleted hidden key", () => {
+  let policyDir: string;
+
+  beforeEach(() => {
+    policyDir = mkdtempSync(join(tmpdir(), "qring-dash-deleted-"));
+    process.env.QRING_CONFIG_DIR = join(policyDir, "config");
+    writeFileSync(
+      join(policyDir, ".q-ring.json"),
+      JSON.stringify({ policy: { mcp: { readableKeys: ["PUBLIC"] } } }),
+    );
+    setPolicyRoot(policyDir);
+    clearPolicyCache();
+    vi.spyOn(process, "cwd").mockReturnValue(policyDir);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    setPolicyRoot(process.cwd());
+    clearPolicyCache();
+    delete process.env.QRING_CONFIG_DIR;
+    rmSync(policyDir, { recursive: true, force: true });
+  });
+
+  it("does not leak a deleted key through an audit detail", () => {
+    const cli = { scope: "global" as const, source: "cli" as const };
+    setSecret("PUBLIC", "public-1", cli);
+    setSecret("PAYMENTS_KEY", "pay-1", cli);
+    logAudit({
+      action: "write",
+      key: "PUBLIC",
+      scope: "q-ring:global",
+      source: "cli",
+      detail: "entangled with PAYMENTS_KEY",
+    });
+    deleteSecret("PAYMENTS_KEY", cli);
+
+    const snap = collectSnapshot(true);
+    expect(snap.secrets.map((s) => s.key)).toContain("PUBLIC");
+    expect(JSON.stringify(snap)).not.toContain("PAYMENTS_KEY");
   });
 });

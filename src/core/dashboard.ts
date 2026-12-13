@@ -472,6 +472,12 @@ interface AgentVisibility {
   isKeyVisible: (key: string) => boolean;
   /** An event passes when its key (if any) is visible and its detail names no hidden key. */
   isEventVisible: (e: AuditEvent) => boolean;
+  /**
+   * Teach the view more key names (every `key` in the audit window): a key
+   * that was deleted after being named in another event's detail is not
+   * listed, so it would otherwise slip past the detail scrub.
+   */
+  learnNames: (names: Iterable<string | undefined>) => void;
 }
 
 type ListedEntry = ReturnType<typeof listSecrets>[number];
@@ -510,7 +516,12 @@ function agentVisibility(listed: ListedEntry[], projectPath: string): AgentVisib
     deniedNames = loadPolicy(projectPath).mcp?.deniedKeys ?? [];
   } catch (err) {
     if (!(err instanceof PolicyConfigError)) throw err;
-    return { entries: [], isKeyVisible: () => false, isEventVisible: (e) => e.key === undefined };
+    return {
+      entries: [],
+      isKeyVisible: () => false,
+      isEventVisible: (e) => e.key === undefined,
+      learnNames: () => {},
+    };
   }
 
   const visible = new Set(entries.map((e) => e.key));
@@ -520,13 +531,21 @@ function agentVisibility(listed: ListedEntry[], projectPath: string): AgentVisib
   const isKeyVisible = (key: string): boolean =>
     visible.has(key) ||
     (!hidden.has(key) && checkKeyReadPolicy(key, undefined, projectPath).allowed);
-  const hiddenNames = [...hidden];
+  const learnNames = (names: Iterable<string | undefined>): void => {
+    for (const name of names) {
+      if (name !== undefined && !visible.has(name) && !hidden.has(name) && !isKeyVisible(name)) {
+        hidden.add(name);
+      }
+    }
+  };
   const isEventVisible = (e: AuditEvent): boolean => {
     if (e.key !== undefined && !isKeyVisible(e.key)) return false;
     const detail = e.detail;
-    return detail === undefined || !hiddenNames.some((name) => mentionsKey(detail, name));
+    if (detail === undefined) return true;
+    for (const name of hidden) if (mentionsKey(detail, name)) return false;
+    return true;
   };
-  return { entries, isKeyVisible, isEventVisible };
+  return { entries, isKeyVisible, isEventVisible, learnNames };
 }
 
 /**
@@ -604,9 +623,13 @@ export function collectSnapshot(agentView = false): DashboardSnapshot {
     else if (s.scope === "org") scopes.org++;
   }
 
-  const auditWindow = queryAudit({
+  const rawWindow = queryAudit({
     since: new Date(Date.now() - AUDIT_WINDOW_SECONDS * 1000).toISOString(),
-  }).filter(
+  });
+  // Names of keys that only live in the audit window (deleted since) must be
+  // judged too, or a detail such as "entangled with X" could still name them.
+  view?.learnNames(rawWindow.map((e) => e.key));
+  const auditWindow = rawWindow.filter(
     (e) =>
       e.action !== "list" &&
       !(agentView && AGENT_HIDDEN_ACTIONS.includes(e.action)) &&
