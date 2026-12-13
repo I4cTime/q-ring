@@ -5,10 +5,11 @@ import { listSecrets } from "../../core/keyring.js";
 import {
   queryAudit,
   detectAnomalies,
-  verifyAuditChain,
+  verifyAuditChainForAgent,
   exportAudit,
   AGENT_HIDDEN_ACTIONS,
 } from "../../core/observer.js";
+import { mcpKeyVisibility } from "../../core/key-visibility.js";
 import { text, opts, enforceToolPolicy, commonSchemas } from "./_shared.js";
 
 const { teamId, orgId, scope, projectPath } = commonSchemas;
@@ -115,7 +116,12 @@ export function registerAuditTools(server: McpServer): void {
       const toolBlock = enforceToolPolicy("detect_anomalies");
       if (toolBlock) return toolBlock;
 
-      const anomalies = detectAnomalies(params.key);
+      // Same key policy as list_secrets: reads of a key the caller may not
+      // see never surface, not even as a count.
+      const anomalies = detectAnomalies(
+        params.key,
+        mcpKeyVisibility({ source: "mcp", projectPath: process.cwd() }),
+      );
       if (anomalies.length === 0) return text("No anomalies detected");
 
       const lines = anomalies.map((a) => `[${a.type}] ${a.description}`);
@@ -141,8 +147,9 @@ export function registerAuditTools(server: McpServer): void {
       const toolBlock = enforceToolPolicy("health_check", params.projectPath);
       if (toolBlock) return toolBlock;
 
-      const entries = listSecrets(opts(params));
-      const anomalies = detectAnomalies();
+      const keyringOpts = opts(params);
+      const entries = listSecrets(keyringOpts);
+      const anomalies = detectAnomalies(undefined, mcpKeyVisibility(keyringOpts));
 
       let healthy = 0;
       let stale = 0;
@@ -189,8 +196,8 @@ export function registerAuditTools(server: McpServer): void {
     "verify_audit_chain",
     [
       "[audit] Recompute the SHA-256 hash chain over the audit log and confirm no event has been mutated, deleted, or reordered.",
-      "Use periodically as a tamper-evidence check, or whenever you suspect the audit log has been touched outside q-ring; the result is informational — this tool does not repair the chain if it is broken.",
-      "Read-only. Returns JSON `{ ok, valid, brokenAt? }` where `valid` is `true` for an intact chain and `brokenAt` (when present) names the first event whose hash did not match.",
+      "Use periodically as a tamper-evidence check, or whenever you suspect the audit log has been touched outside q-ring; the result is informational, this tool does not repair the chain if it is broken.",
+      "Read-only. Returns JSON `{ ok, valid, brokenAt?, reason?, totalEvents, validEvents }`: `valid` is `true` for an intact chain, `brokenAt` (when present) is the position of the first broken event among the events this surface shows, and `reason` explains a break that is not a per-event hash mismatch (the log was truncated or rewritten). `totalEvents` and `validEvents` are deprecated and will be removed in 1.0; use `valid` and `brokenAt` instead.",
     ].join(" "),
     {},
     toolAnnotations("verify_audit_chain"),
@@ -198,8 +205,9 @@ export function registerAuditTools(server: McpServer): void {
       const toolBlock = enforceToolPolicy("verify_audit_chain");
       if (toolBlock) return toolBlock;
 
-      const result = verifyAuditChain();
-      return text(JSON.stringify(result, null, 2));
+      // Agent view: counts and positions skip canary records, and the broken
+      // event itself is never returned (see verifyAuditChainForAgent).
+      return text(JSON.stringify(verifyAuditChainForAgent(), null, 2));
     },
   );
 

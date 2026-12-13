@@ -3,7 +3,7 @@
 0.19 is the release candidate for q-ring 1.0. This document lists the
 surface that is **frozen** as of 0.19, the parts that stay **experimental**,
 what semantic versioning promises from 1.0 on, how deprecations work, what
-is **deprecated in 0.19**, and which versions receive fixes.
+is **deprecated in 0.19** and 0.20, and which versions receive fixes.
 
 Every list here is derived from the code on `main` (0.18.0 plus the
 `[Unreleased]` section of the [CHANGELOG](../CHANGELOG.md)), not from
@@ -545,6 +545,14 @@ Considered and **kept** (not deprecated):
 - Approvals granted before 0.14.0 and entanglement registries without a
   `version`: the former already grant nothing (`qring doctor` reports
   them), the latter are still read as is.
+
+## Deprecated in 0.20
+
+Removed in **1.0**. The CHANGELOG lists the same item under `Deprecated`.
+
+| What | Replacement | Removed in | Warning | Evidence |
+| --- | --- | --- | --- | --- |
+| The `totalEvents` and `validEvents` fields of the MCP `verify_audit_chain` response (they count canary lines) | `valid` and `brokenAt` | 1.0 | none (a response field has no caller to warn) | `verifyAuditChainForAgent` in `src/core/observer.ts` |
 
 ## Support window
 

@@ -16,6 +16,7 @@ import {
   queryAudit,
   detectAnomalies,
   verifyAuditChain,
+  verifyAuditChainForAgent,
   type AuditEvent,
   type AccessAnomaly,
   type AuditAction,
@@ -25,7 +26,7 @@ import { collapseEnvironment, readProjectConfig, type CollapseResult } from "./c
 import { listHooks, type HookEntry, type HookType } from "./hooks.js";
 import { listApprovals } from "./approval.js";
 import { listMemory } from "./memory.js";
-import { getPolicySummary, PolicyConfigError } from "./policy.js";
+import { checkKeyReadPolicy, getPolicySummary, loadPolicy, PolicyConfigError } from "./policy.js";
 import { buildSessions, type AgentSession } from "./sessions.js";
 import { getDashboardHtml } from "./dashboard-html.js";
 import { PACKAGE_VERSION } from "../version.js";
@@ -465,16 +466,141 @@ function buildCanaries(
   return out;
 }
 
+interface AgentVisibility {
+  /** Entries the caller may list (what `list_secrets` returns over MCP). */
+  entries: ListedEntry[];
+  isKeyVisible: (key: string) => boolean;
+  /** An event passes when its key (if any) is visible and its detail names no hidden key. */
+  isEventVisible: (e: AuditEvent) => boolean;
+  /**
+   * Teach the view more key names (every `key` in the audit window): a key
+   * that was deleted after being named in another event's detail is not
+   * listed, so it would otherwise slip past the detail scrub.
+   */
+  learnNames: (names: Iterable<string | undefined>) => void;
+}
+
+type ListedEntry = ReturnType<typeof listSecrets>[number];
+
+const KEY_NAME_CHAR = /[A-Za-z0-9_.-]/;
+
+/** True when `name` occurs in `text` as a whole key name, not inside a longer one. */
+function mentionsKey(text: string, name: string): boolean {
+  let from = 0;
+  for (;;) {
+    const i = text.indexOf(name, from);
+    if (i < 0) return false;
+    const before = i > 0 ? text[i - 1] : "";
+    const after = text[i + name.length] ?? "";
+    if (!KEY_NAME_CHAR.test(before) && !KEY_NAME_CHAR.test(after)) return true;
+    from = i + 1;
+  }
+}
+
 /**
- * @param agentView drop the actions agents must never see (canary trips and
- *   alert records). Set for a dashboard an MCP agent started: it holds the
- *   URL and token, so it can read every snapshot.
+ * Key-name visibility for an agent-view dashboard, the rule `list_secrets`
+ * applies to an MCP caller (checkKeyReadPolicy). A listed key is visible when
+ * at least one of its entries passes. A name that is not in the vault (a
+ * deleted key still in the audit window, a missing manifest key) is judged on
+ * its name alone, since there are no tags to check. An event whose detail
+ * names a hidden key ("entangled with X") is dropped as well. A policy file
+ * that cannot be loaded hides every key (the policy card reports the error).
+ */
+function agentVisibility(listed: ListedEntry[], projectPath: string): AgentVisibility {
+  let entries: ListedEntry[];
+  let deniedNames: string[];
+  try {
+    entries = listed.filter(
+      (e) => checkKeyReadPolicy(e.key, e.envelope?.meta.tags, projectPath).allowed,
+    );
+    deniedNames = loadPolicy(projectPath).mcp?.deniedKeys ?? [];
+  } catch (err) {
+    if (!(err instanceof PolicyConfigError)) throw err;
+    return {
+      entries: [],
+      isKeyVisible: () => false,
+      isEventVisible: (e) => e.key === undefined,
+      learnNames: () => {},
+    };
+  }
+
+  const visible = new Set(entries.map((e) => e.key));
+  const hidden = new Set(
+    [...listed.map((e) => e.key), ...deniedNames].filter((k) => !visible.has(k)),
+  );
+  const isKeyVisible = (key: string): boolean =>
+    visible.has(key) ||
+    (!hidden.has(key) && checkKeyReadPolicy(key, undefined, projectPath).allowed);
+  const learnNames = (names: Iterable<string | undefined>): void => {
+    for (const name of names) {
+      if (name !== undefined && !visible.has(name) && !hidden.has(name) && !isKeyVisible(name)) {
+        hidden.add(name);
+      }
+    }
+  };
+  const isEventVisible = (e: AuditEvent): boolean => {
+    if (e.key !== undefined && !isKeyVisible(e.key)) return false;
+    const detail = e.detail;
+    if (detail === undefined) return true;
+    for (const name of hidden) if (mentionsKey(detail, name)) return false;
+    return true;
+  };
+  return { entries, isKeyVisible, isEventVisible, learnNames };
+}
+
+/**
+ * Agent view of the anomaly list: sample events the caller may not see are
+ * dropped, and so is a count-based anomaly that counted any of them, since its
+ * description would still reflect reads the caller may not see. A chain break
+ * stays (the event goes, the verdict does not).
+ */
+function anomaliesForAgent(
+  anomalies: AccessAnomaly[],
+  isEventVisible: (e: AuditEvent) => boolean,
+): AccessAnomaly[] {
+  const out: AccessAnomaly[] = [];
+  for (const a of anomalies) {
+    const events = a.events.filter(isEventVisible);
+    if (events.length < a.events.length && a.type !== "tampered") continue;
+    out.push({ ...a, events });
+  }
+  return out;
+}
+
+function manifestForAgent(
+  manifest: ManifestSnapshot | null,
+  isKeyVisible: (key: string) => boolean,
+): ManifestSnapshot | null {
+  if (!manifest) return null;
+  return {
+    ...manifest,
+    missing: manifest.missing.filter(isKeyVisible),
+    expired: manifest.expired.filter(isKeyVisible),
+    stale: manifest.stale.filter(isKeyVisible),
+  };
+}
+
+/**
+ * @param agentView the dashboard an MCP agent started: it holds the URL and
+ *   token, so it can read every snapshot. Drop the actions agents must never
+ *   see (canary trips and alert records), and apply the caller's key policy
+ *   (policy.mcp deniedKeys / readableKeys / deniedTags) to every collection
+ *   that names a key, so the page shows what `list_secrets` would.
  */
 export function collectSnapshot(agentView = false): DashboardSnapshot {
   const projectPath = process.cwd();
-  const entries = listSecrets({ source: "api", silent: true, projectPath });
+  const listed = listSecrets({ source: "api", silent: true, projectPath });
+  const view = agentView ? agentVisibility(listed, projectPath) : null;
+  const entries = view ? view.entries : listed;
+  const isKeyVisible = view ? view.isKeyVisible : (): boolean => true;
 
-  const secrets = entries.map(toSecretSnapshot);
+  const secrets = view
+    ? entries
+        .map(toSecretSnapshot)
+        .map((s) =>
+          s.entangled ? { ...s, entangled: s.entangled.filter((p) => isKeyVisible(p.key)) } : s,
+        )
+    : entries.map(toSecretSnapshot);
 
   let healthy = 0;
   let stale = 0;
@@ -497,15 +623,27 @@ export function collectSnapshot(agentView = false): DashboardSnapshot {
     else if (s.scope === "org") scopes.org++;
   }
 
-  const auditWindow = queryAudit({
+  const rawWindow = queryAudit({
     since: new Date(Date.now() - AUDIT_WINDOW_SECONDS * 1000).toISOString(),
-  }).filter((e) => e.action !== "list" && !(agentView && AGENT_HIDDEN_ACTIONS.includes(e.action)));
+  });
+  // Names of keys that only live in the audit window (deleted since) must be
+  // judged too, or a detail such as "entangled with X" could still name them.
+  view?.learnNames(rawWindow.map((e) => e.key));
+  const auditWindow = rawWindow.filter(
+    (e) =>
+      e.action !== "list" &&
+      !(agentView && AGENT_HIDDEN_ACTIONS.includes(e.action)) &&
+      (!view || view.isEventVisible(e)),
+  );
 
   const recent: DashboardAuditEvent[] = agentView
     ? auditWindow.slice(0, 80).map(projectForAgent)
     : auditWindow.slice(0, 80);
-  const anomalies: DashboardAnomaly[] = agentView
-    ? detectAnomalies().map((a) => ({ ...a, events: a.events.map(projectForAgent) }))
+  const anomalies: DashboardAnomaly[] = view
+    ? anomaliesForAgent(detectAnomalies(undefined, view), view.isEventVisible).map((a) => ({
+        ...a,
+        events: a.events.map(projectForAgent),
+      }))
     : detectAnomalies();
 
   const sessions = buildSessions(auditWindow, SESSION_RECENT_EVENTS).map<AgentSessionSnapshot>(
@@ -520,18 +658,20 @@ export function collectSnapshot(agentView = false): DashboardSnapshot {
     }),
   );
 
-  const approvals = listApprovals().map<ApprovalSnapshot>((a) => ({
-    id: a.id,
-    key: a.key,
-    scope: a.scope,
-    reason: a.reason,
-    grantedBy: a.grantedBy,
-    grantedAt: a.grantedAt,
-    expiresAt: a.expiresAt,
-    secondsRemaining: Math.floor((new Date(a.expiresAt).getTime() - Date.now()) / 1000),
-    valid: a.valid && !a.tampered,
-    tampered: a.tampered,
-  }));
+  const approvals = listApprovals()
+    .filter((a) => !agentView || isKeyVisible(a.key))
+    .map<ApprovalSnapshot>((a) => ({
+      id: a.id,
+      key: a.key,
+      scope: a.scope,
+      reason: a.reason,
+      grantedBy: a.grantedBy,
+      grantedAt: a.grantedAt,
+      expiresAt: a.expiresAt,
+      secondsRemaining: Math.floor((new Date(a.expiresAt).getTime() - Date.now()) / 1000),
+      valid: a.valid && !a.tampered,
+      tampered: a.tampered,
+    }));
 
   const hookEntries = listHooks().map<HookSnapshot>((h) => ({
     id: h.id,
@@ -550,14 +690,20 @@ export function collectSnapshot(agentView = false): DashboardSnapshot {
     health: { healthy, stale, expired, noDecay, total: secrets.length, rotationDue },
     scopes,
     protectedCount,
-    entanglements: listEntanglements(),
+    entanglements: agentView
+      ? listEntanglements().filter((p) => isKeyVisible(p.source.key) && isKeyVisible(p.target.key))
+      : listEntanglements(),
     tunnels: tunnelList(),
     audit: recent,
     auditMetrics: buildAuditMetrics(auditWindow),
     anomalies,
     sessions,
     environment: collapseEnvironment({ projectPath }),
-    manifest: buildManifest(projectPath, secrets),
+    // Built from the full listing, then names filtered: built from the
+    // filtered list, a hidden required key would surface as "missing".
+    manifest: agentView
+      ? manifestForAgent(buildManifest(projectPath, listed.map(toSecretSnapshot)), isKeyVisible)
+      : buildManifest(projectPath, secrets),
     policy: buildPolicySnapshot(projectPath),
     approvals,
     hooks: hookEntries,
@@ -566,7 +712,18 @@ export function collectSnapshot(agentView = false): DashboardSnapshot {
     // projection already drops canary actions, and this list is the other
     // way a tripwire could be read off the page.
     canaries: agentView ? [] : buildCanaries(entries, auditWindow),
+    // Agent view: counts and the break position skip canary records
+    // (verifyAuditChainForAgent), like MCP verify_audit_chain.
     auditChain: (() => {
+      if (agentView) {
+        const chain = verifyAuditChainForAgent();
+        return {
+          intact: chain.valid,
+          totalEvents: chain.totalEvents,
+          validEvents: chain.validEvents,
+          ...(chain.brokenAt != null ? { brokenAt: chain.brokenAt } : {}),
+        };
+      }
       const chain = verifyAuditChain();
       return {
         intact: chain.intact,

@@ -15,6 +15,30 @@ All notable changes to this project will be documented in this file.
   `@hono/node-server >=2.1.6` so a future install cannot slide back, and the
   development-only `minimatch` is held at `>=11.0.8` for its two moderate
   ReDoS advisories. `pnpm audit` is clean.
+- **Agent-started dashboard honours the key policy.** The dashboard that
+  `status_dashboard` starts for an agent used to list every key name,
+  entanglement, approval, audit event, session, anomaly and manifest name,
+  including the ones `policy.mcp` hides from `list_secrets`. `collectSnapshot`
+  now has an agent view that filters all seven by `deniedKeys`, `readableKeys`
+  and `deniedTags`. The operator's `qring dashboard` is unchanged, and a
+  corrupt policy fails closed. Refs #157.
+- **`agent_scan`, `health_check` and `detect_anomalies` filter hidden keys.**
+  `runHealthScan` with the MCP source filters the listing before it builds
+  counts, warnings and rotation suggestions, so an expired or stale key the
+  policy hides is no longer named. `detectAnomalies` drops reads of hidden
+  keys before a finding is built. The CLI daemon (`qring agent --once`) is
+  unchanged. Refs #155.
+- **`verify_audit_chain` over MCP returns the agent view.** Counts and
+  `brokenAt` are computed over the events the agent may see, `canary` and
+  `canary_alert` lines are excluded, and `brokenEvent` is never returned. The
+  CLI `qring audit:verify` and `qring doctor` keep the raw result. Refs #150.
+- **`diff_environments` and `promote_secret` honour the approval gate.** Over
+  MCP, a `requiresApproval` key with no live grant is reported as
+  `approval-required` in the diff and refused in promote with the same Access
+  Denied text as `get_secret`; both outcomes are audited. This closes an
+  equality oracle: comparing two environments no longer reveals whether a
+  gated value matches another. The new diff status is additive and ships under
+  the stability contract's security exception. Refs #149.
 
 ### Changed
 - **Node.js floor raised to 24.** `engines.node` is now `>=24` (it was `>=18`
@@ -30,6 +54,12 @@ All notable changes to this project will be documented in this file.
 - **Dependencies.** `commander` 15.1.0; `tsup` 9 for the build (needs the new
   floor); the bundled status-dashboard client is rebuilt on Preact 11.2.0
   (development group bump, no behaviour change).
+
+### Deprecated
+- **`totalEvents` and `validEvents` in the MCP `verify_audit_chain`
+  response.** Both are now computed over agent-visible events only and stay
+  for compatibility; use `valid` and `brokenAt` instead. Removed in 1.0. There
+  is no stderr warning: a response field has no caller to warn.
 
 ## [0.19.2] — 2026-11-14
 

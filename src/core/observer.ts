@@ -142,7 +142,10 @@ export function setAuditAgentLabel(label: string | null): void {
     auditAgentLabel = null;
     return;
   }
-  const cleaned = label.replace(/[^\x20-\x7e]/g, "").trim().slice(0, 128);
+  const cleaned = label
+    .replace(/[^\x20-\x7e]/g, "")
+    .trim()
+    .slice(0, 128);
   auditAgentLabel = cleaned.length > 0 ? cleaned : null;
 }
 
@@ -211,9 +214,7 @@ function getLastLineHash(): string | undefined {
   }
 }
 
-export function logAudit(
-  event: Omit<AuditEvent, "timestamp" | "pid" | "prevHash">,
-): void {
+export function logAudit(event: Omit<AuditEvent, "timestamp" | "pid" | "prevHash">): void {
   try {
     // Reading the previous head, appending, and updating the keyed anchor must
     // be one atomic critical section — otherwise two concurrent writers (MCP +
@@ -319,10 +320,7 @@ export function queryAudit(query: AuditQuery = {}): AuditEvent[] {
       events = events.filter((e) => new Date(e.timestamp).getTime() >= since);
     }
 
-    events.sort(
-      (a, b) =>
-        new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime(),
-    );
+    events.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
 
     if (query.limit) events = events.slice(0, query.limit);
 
@@ -422,6 +420,76 @@ export function verifyAuditChain(): VerifyResult {
   return { totalEvents: lines.length, validEvents, intact: true };
 }
 
+/**
+ * The agent's view of a chain verification. Counts and positions refer to the
+ * agent-visible line sequence (lines whose action is not in
+ * AGENT_HIDDEN_ACTIONS), so the payload cannot reveal how many canary records
+ * the log holds or where they sit. `totalEvents` / `validEvents` are
+ * deprecated on the MCP surface and go away in 1.0; `valid` + `brokenAt`
+ * replace them.
+ */
+export interface AgentVerifyResult {
+  ok: true;
+  valid: boolean;
+  /** Index of the first broken line among agent-visible lines. */
+  brokenAt?: number;
+  reason?: string;
+  /** @deprecated Removed from the MCP payload in 1.0. */
+  totalEvents: number;
+  /** @deprecated Removed from the MCP payload in 1.0. */
+  validEvents: number;
+}
+
+/**
+ * verifyAuditChain() mapped onto the agent-visible line sequence. The raw
+ * result (CLI, doctor, operator dashboard) is unchanged. A break on a hidden
+ * line is reported at the next visible line (or at the visible count when
+ * none follows); a keyed-anchor mismatch keeps `reason` and points at the
+ * last visible line. The broken event itself is never returned.
+ */
+export function verifyAuditChainForAgent(): AgentVerifyResult {
+  const raw = verifyAuditChain();
+  const path = getAuditPath();
+  const lines = existsSync(path)
+    ? readFileSync(path, "utf8")
+        .split("\n")
+        .filter((l) => l.trim())
+    : [];
+
+  // Map over exactly the lines the raw verification saw: a writer may have
+  // appended between the two reads, and appends only extend the tail.
+  const hidden = new Set<string>(AGENT_HIDDEN_ACTIONS);
+  const visible = lines.slice(0, raw.totalEvents).map((l) => {
+    try {
+      const event = JSON.parse(l) as Partial<AuditEvent>;
+      return !(typeof event.action === "string" && hidden.has(event.action));
+    } catch {
+      // Unparseable: no action to hide by, and it is the break point anyway.
+      return true;
+    }
+  });
+  const visibleBefore = (end: number): number => visible.slice(0, end).filter(Boolean).length;
+
+  const totalEvents = visibleBefore(visible.length);
+  const result: AgentVerifyResult = {
+    ok: true,
+    valid: raw.intact,
+    totalEvents,
+    validEvents: visibleBefore(raw.validEvents),
+  };
+
+  if (!raw.intact) {
+    if (raw.reason !== undefined) {
+      result.reason = raw.reason;
+      result.brokenAt = Math.max(totalEvents - 1, 0);
+    } else if (raw.brokenAt !== undefined) {
+      result.brokenAt = visibleBefore(raw.brokenAt);
+    }
+  }
+
+  return result;
+}
+
 export interface ExportOptions {
   since?: string;
   until?: string;
@@ -513,12 +581,30 @@ export interface AccessAnomaly {
   events: AuditEvent[];
 }
 
-export function detectAnomalies(key?: string): AccessAnomaly[] {
-  const recent = queryAudit({
+export interface AnomalyAgentView {
+  /**
+   * True when the caller's key policy lets it see this key. Reads of keys it
+   * rejects are dropped before any anomaly is computed, so neither a key
+   * name nor a count derived from hidden reads reaches the caller.
+   */
+  isKeyVisible: (key: string) => boolean;
+}
+
+/**
+ * Heuristic anomaly scan over the last hour of reads plus a chain check.
+ * Pass `agentView` for an agent-facing surface: reads of keys the caller may
+ * not see are ignored, and a chain break is reported on the agent-visible
+ * line numbering (verifyAuditChainForAgent) without the broken event.
+ */
+export function detectAnomalies(key?: string, agentView?: AnomalyAgentView): AccessAnomaly[] {
+  let recent = queryAudit({
     key,
     action: "read",
     since: new Date(Date.now() - 3600000).toISOString(),
   });
+  if (agentView) {
+    recent = recent.filter((e) => e.key === undefined || agentView.isKeyVisible(e.key));
+  }
 
   const anomalies: AccessAnomaly[] = [];
 
@@ -541,6 +627,18 @@ export function detectAnomalies(key?: string): AccessAnomaly[] {
       description: `${nightAccess.length} access(es) during unusual hours (1am-5am)`,
       events: nightAccess,
     });
+  }
+
+  if (agentView) {
+    const verification = verifyAuditChainForAgent();
+    if (!verification.valid) {
+      anomalies.push({
+        type: "tampered",
+        description: `Audit chain broken at event #${verification.brokenAt}`,
+        events: [],
+      });
+    }
+    return anomalies;
   }
 
   const verification = verifyAuditChain();

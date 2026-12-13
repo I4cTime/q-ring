@@ -8,8 +8,16 @@
  * operations go through the normal keyring API so scope resolution, policy
  * checks, audit and hooks all apply.
  */
-import { getEnvelope, listSecrets, setSecret, type KeyringOptions } from "./keyring.js";
+import {
+  approvalGateBlocks,
+  getEnvelope,
+  listSecrets,
+  setSecret,
+  type KeyringOptions,
+} from "./keyring.js";
 import { ownState, type Environment } from "./envelope.js";
+import { logAudit } from "./observer.js";
+import { notifyApprovalRequested } from "./notify.js";
 import type { Scope } from "./scope.js";
 
 export interface PromoteOptions extends KeyringOptions {
@@ -35,9 +43,7 @@ export interface PromoteResult {
 export class PromoteConflictError extends Error {
   readonly code = "ERR_PROMOTE_CONFLICT";
   constructor(key: string, to: Environment) {
-    super(
-      `"${key}" already has a different value for env "${to}" — pass force to overwrite it`,
-    );
+    super(`"${key}" already has a different value for env "${to}" — pass force to overwrite it`);
   }
 }
 
@@ -60,6 +66,24 @@ export function promoteSecret(key: string, opts: PromoteOptions): PromoteResult 
   const found = getEnvelope(key, opts);
   if (!found) throw new Error(`Secret "${key}" not found`);
   const { envelope, scope } = found;
+  // Comparing source and target is an equality oracle on the value, so an
+  // MCP caller needs the same live approval grant as for get_secret.
+  if (approvalGateBlocks(key, scope, envelope.meta, opts)) {
+    if (!opts.silent) {
+      const source = opts.source ?? "cli";
+      logAudit({
+        action: "read",
+        key,
+        scope,
+        source,
+        detail: "blocked: requires user approval (promote)",
+      });
+      notifyApprovalRequested(key, source);
+    }
+    throw new Error(
+      `Access Denied: This secret requires user approval. Please ask the user to run 'qring approve ${key}'`,
+    );
+  }
   const states = envelope.states;
   if (!states) {
     throw new Error(
@@ -90,7 +114,14 @@ export function promoteSecret(key: string, opts: PromoteOptions): PromoteResult 
   return { key, scope, from: opts.from, to: opts.to, previous, changed: true };
 }
 
-export type DiffStatus = "same" | "different" | "only-a" | "only-b" | "collapsed";
+export type DiffStatus =
+  | "same"
+  | "different"
+  | "only-a"
+  | "only-b"
+  | "collapsed"
+  /** MCP only: the key needs a live `qring approve` grant before it is compared. */
+  | "approval-required";
 
 export interface DiffEntry {
   key: string;
@@ -118,6 +149,8 @@ export interface DiffResult {
  * Compare two environments across the visible secrets. Values are compared
  * for equality but never returned. A collapsed secret (single value) is the
  * same in every environment by definition and is reported as "collapsed".
+ * Over MCP, a `requiresApproval` key with no live grant is reported as
+ * "approval-required" without its values being read or compared.
  */
 export function diffEnvironments(opts: DiffOptions): DiffResult {
   assertEnvName(opts.a, "first");
@@ -127,13 +160,26 @@ export function diffEnvironments(opts: DiffOptions): DiffResult {
   for (const entry of listSecrets(opts)) {
     if (wanted && !wanted.has(entry.key)) continue;
     const states = entry.envelope?.states;
+    // Presence in an env is not the value; skip keys in neither env before
+    // the gate so they neither show up nor add audit events.
+    if (states && !Object.hasOwn(states, opts.a) && !Object.hasOwn(states, opts.b)) continue;
     let status: DiffStatus;
-    if (!states) {
+    if (approvalGateBlocks(entry.key, entry.scope, entry.envelope?.meta, opts)) {
+      status = "approval-required";
+      if (!opts.silent) {
+        logAudit({
+          action: "read",
+          key: entry.key,
+          scope: entry.scope,
+          source: opts.source ?? "cli",
+          detail: "blocked: requires user approval (diff)",
+        });
+      }
+    } else if (!states) {
       status = "collapsed";
     } else {
       const va = ownState(states, opts.a);
       const vb = ownState(states, opts.b);
-      if (va === undefined && vb === undefined) continue; // in neither env
       if (va === undefined) status = "only-b";
       else if (vb === undefined) status = "only-a";
       else status = va === vb ? "same" : "different";
@@ -146,6 +192,7 @@ export function diffEnvironments(opts: DiffOptions): DiffResult {
     "only-a": 0,
     "only-b": 0,
     collapsed: 0,
+    "approval-required": 0,
   };
   for (const e of entries) summary[e.status] += 1;
   const drift = summary.different + summary["only-a"] + summary["only-b"] > 0;
